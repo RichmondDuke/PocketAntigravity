@@ -1,0 +1,129 @@
+# ==============================================================================
+# PocketAntigravity GitHub Ignore Rules
+# Policy: Track source code, Gradle scripts, and root README.md only.
+# Ignore all other documentation, intermediate artifacts, final outputs,
+# IDE/local machine configs, logs, and credentials.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. Documentation & Non-Code Text Files (keep ONLY root README.md & README.zh-CN.md)
+# ------------------------------------------------------------------------------
+*.md
+*.markdown
+*.mdx
+*.txt
+*.pdf
+*.doc
+*.docx
+*.rtf
+*.rst
+*.adoc
+*.odt
+*.pages
+docs/
+doc/
+CHANGELOG*
+HISTORY*
+NOTICE*
+!/README.md
+!/README.zh-CN.md
+
+# ------------------------------------------------------------------------------
+# 2. Android / Gradle Intermediate & Final Build Artifacts
+# ------------------------------------------------------------------------------
+.gradle/
+**/.gradle/
+build/
+**/build/
+app/build/
+bin/
+gen/
+out/
+obj/
+.cxx/
+.externalNativeBuild/
+captures/
+.kotlin/
+.navigation/
+
+# Compiled & packaged outputs
+*.apk
+*.ap_
+*.aab
+*.ipa
+*.dex
+*.class
+*.jar
+!/android-app/gradle/wrapper/gradle-wrapper.jar
+*.aar
+*.war
+*.ear
+*.o
+*.obj
+*.so
+*.a
+*.dll
+*.dylib
+*.exe
+*.dmg
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+outputs/
+release/
+dist/
+
+# ------------------------------------------------------------------------------
+# 3. Local Machine Paths, Keystores & Sensitive Credentials
+# ------------------------------------------------------------------------------
+local.properties
+**/local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+google-services.json
+.env
+.env.*
+
+# ------------------------------------------------------------------------------
+# 4. Crash Reports, JVM Dumps & Runtime Logs
+# ------------------------------------------------------------------------------
+*.log
+*.hprof
+hs_err_pid*
+replay_pid*
+logs/
+crash-reports/
+
+# ------------------------------------------------------------------------------
+# 5. IDE & OS Generated Metadata
+# ------------------------------------------------------------------------------
+.idea/
+*.iml
+.project
+.classpath
+.settings/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+
+# ------------------------------------------------------------------------------
+# 6. Auxiliary Build / Package Caches
+# ------------------------------------------------------------------------------
+node_modules/
+**/node_modules/
+package-lock.json
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+coverage/
