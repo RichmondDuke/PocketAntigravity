@@ -34,6 +34,7 @@ interface AppStrings {
     val isEn: Boolean
     // Common
     val back: String
+    val backToHome: String
     val close: String
     val cancel: String
     val save: String
@@ -517,6 +518,7 @@ interface AppStrings {
 object ZhCnStrings : AppStrings {
     override val isEn = false
     override val back = "返回"
+    override val backToHome = "返回首页"
     override val close = "关闭"
     override val cancel = "取消"
     override val save = "保存"
@@ -870,6 +872,7 @@ object ZhCnStrings : AppStrings {
 object EnStrings : AppStrings {
     override val isEn = true
     override val back = "Back"
+    override val backToHome = "Back to Home"
     override val close = "Close"
     override val cancel = "Cancel"
     override val save = "Save"

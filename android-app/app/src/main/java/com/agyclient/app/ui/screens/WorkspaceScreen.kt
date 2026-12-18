@@ -5,11 +5,19 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import android.util.LruCache
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +34,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -37,7 +46,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddComment
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
@@ -52,12 +60,13 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.PushPin
@@ -102,12 +111,26 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
@@ -145,9 +168,11 @@ import com.agyclient.app.data.SendDispatchMode
 import com.agyclient.app.data.SlashCommandItem
 import com.agyclient.app.data.StepKind
 import com.agyclient.app.data.TimelineItem
+import com.agyclient.app.data.TimelineProjector
 import com.agyclient.app.data.TransportKind
 import com.agyclient.app.data.UsageFormatters
 import com.agyclient.app.data.UsageSnapshot
+import com.agyclient.app.data.UserMediaAttachment
 import com.agyclient.app.data.WorkspaceFileItem
 import com.agyclient.app.i18n.LocalAppStrings
 import com.agyclient.app.protocol.ApprovalRiskClassifier
@@ -190,7 +215,7 @@ fun WorkspaceScreen(
     activeCascadeId: String?,
     timelineItems: List<TimelineItem>,
     earliestLoadedStepIndex: Int,
-    totalServerSteps: Int,
+    @Suppress("UNUSED_PARAMETER") totalServerSteps: Int,
     isLoadingOlderSteps: Boolean,
     models: List<ModelOption>,
     selectedModelEnum: String,
@@ -218,6 +243,7 @@ fun WorkspaceScreen(
     artifactCount: Int = 0,
     onOpenArtifacts: () -> Unit = {},
     onOpenLocalFile: (String) -> Unit = {},
+    onOpenUserMedia: (UserMediaAttachment) -> Unit = {},
     usageSnapshot: UsageSnapshot = UsageSnapshot(),
     isRefreshingUsage: Boolean = false,
     onRefreshUsage: () -> Unit = {},
@@ -308,11 +334,40 @@ fun WorkspaceScreen(
         else outboxMessages.filter { it.cascadeId == activeCascadeId }
     }
 
+    val uniqueTimelineItems = remember(timelineItems) { timelineItems.distinctBy { it.key } }
+    val scrollTracker = remember { TimelineScrollTracker() }
+    val latestUniqueItems by rememberUpdatedState(uniqueTimelineItems)
+    val latestEarliestStep by rememberUpdatedState(earliestLoadedStepIndex)
+    val latestIsLoadingOlder by rememberUpdatedState(isLoadingOlderSteps)
+    val latestOnLoadOlderSteps by rememberUpdatedState(onLoadOlderSteps)
+
     val isScrolledAwayFromBottom by remember {
         derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 2 && lastVisible < total - 2
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf false
+            val viewportBottom = info.viewportEndOffset - info.afterContentPadding
+            last.index < info.totalItemsCount - 1 || (last.offset + last.size) > viewportBottom + 64
+        }
+    }
+
+    suspend fun scrollToTrueBottom(animate: Boolean) {
+        val count = uniqueTimelineItems.size
+        if (count <= 0) return
+        val targetIdx = count - 1
+        if (animate && listState.firstVisibleItemIndex >= (targetIdx - 4).coerceAtLeast(0)) {
+            listState.animateScrollToItem(targetIdx)
+        } else {
+            listState.scrollToItem(targetIdx)
+        }
+        withFrameNanos { }
+        val info = listState.layoutInfo
+        val lastInfo = info.visibleItemsInfo.lastOrNull { it.index == targetIdx }
+        if (lastInfo != null) {
+            val viewportBottom = info.viewportEndOffset - info.afterContentPadding
+            val hiddenTail = (lastInfo.offset + lastInfo.size) - viewportBottom
+            if (hiddenTail > 0) {
+                listState.scrollBy(hiddenTail.toFloat())
+            }
         }
     }
 
@@ -323,15 +378,116 @@ fun WorkspaceScreen(
     }
 
     LaunchedEffect(activeCascadeId) {
-        if (timelineItems.isNotEmpty()) {
-            listState.scrollToItem((timelineItems.size - 1).coerceAtLeast(0))
+        scrollTracker.resetForCascade(activeCascadeId)
+    }
+
+    LaunchedEffect(listState, activeCascadeId) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val idx = listState.firstVisibleItemIndex
+            val offset = listState.firstVisibleItemScrollOffset
+            val last = info.visibleItemsInfo.lastOrNull()
+            val away = if (last == null || info.totalItemsCount == 0) {
+                false
+            } else {
+                last.index < info.totalItemsCount - 1 ||
+                    (last.offset + last.size) > (info.viewportEndOffset - info.afterContentPadding + 64)
+            }
+            val earliest = latestEarliestStep
+            val loadingOlder = latestIsLoadingOlder
+            val items = latestUniqueItems
+            TimelineObserverSnapshot(
+                settledBottom = scrollTracker.settledBottom,
+                firstIdx = idx,
+                firstOffset = offset,
+                canScrollBackward = listState.canScrollBackward,
+                isAwayFromBottom = away,
+                earliestStepIndex = earliest,
+                isLoadingOlder = loadingOlder,
+                itemCount = items.size
+            )
+        }.distinctUntilChanged().collect { snap ->
+            val items = latestUniqueItems
+            if (snap.settledBottom && scrollTracker.prevItems === items && items.isNotEmpty()) {
+                val anchorItem = items.getOrNull(snap.firstIdx)
+                scrollTracker.anchorKey = anchorItem?.key
+                scrollTracker.anchorFallbackStepIdx = anchorItem?.let { TimelineProjector.extractAnchorStepIndex(it) }
+                scrollTracker.anchorScrollOffset = snap.firstOffset
+                scrollTracker.wasAwayFromBottom = snap.isAwayFromBottom
+            }
+            if (
+                snap.settledBottom &&
+                snap.earliestStepIndex > 0 &&
+                !snap.isLoadingOlder &&
+                snap.itemCount > 0
+            ) {
+                val nearTop = snap.firstIdx in 1..2 || (snap.firstIdx == 0 && snap.firstOffset < 240)
+                val shouldPrefill = !snap.canScrollBackward && scrollTracker.autoPrefillCount < 4
+                if ((snap.canScrollBackward && nearTop) || shouldPrefill) {
+                    if (!snap.canScrollBackward) scrollTracker.autoPrefillCount++
+                    latestOnLoadOlderSteps()
+                }
+            }
         }
     }
 
-    LaunchedEffect(timelineItems.size, timelineItems.lastOrNull()?.key) {
-        if (timelineItems.isNotEmpty() && !isScrolledAwayFromBottom && !isLoadingOlderSteps) {
-            listState.animateScrollToItem(listState.layoutInfo.totalItemsCount.minus(1).coerceAtLeast(0))
+    val tailContentSig = remember(uniqueTimelineItems) {
+        when (val last = uniqueTimelineItems.lastOrNull()) {
+            is TimelineItem.AssistantReply -> "${last.key}:${last.step.responseText.length}:${last.absorbedThinkingText.length}:${last.showFooter}"
+            is TimelineItem.EvidenceGroup -> "${last.key}:${last.steps.size}:${last.isRunning}"
+            else -> last?.key.orEmpty()
         }
+    }
+
+    LaunchedEffect(activeCascadeId, uniqueTimelineItems, tailContentSig) {
+        if (uniqueTimelineItems.isEmpty()) {
+            scrollTracker.prevItems = emptyList()
+            scrollTracker.anchorKey = null
+            scrollTracker.anchorFallbackStepIdx = null
+            scrollTracker.anchorScrollOffset = 0
+            scrollTracker.wasAwayFromBottom = false
+            return@LaunchedEffect
+        }
+
+        if (!scrollTracker.settledBottom) {
+            withTimeoutOrNull(400L) {
+                snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it >= uniqueTimelineItems.size }
+            }
+            scrollToTrueBottom(animate = false)
+            scrollTracker.settledBottom = true
+            scrollTracker.wasAwayFromBottom = false
+        } else {
+            val oldItems = scrollTracker.prevItems
+            val isPrepend = TimelineProjector.isPrependUpdate(oldItems, uniqueTimelineItems)
+            if (isPrepend) {
+                if (!scrollTracker.wasAwayFromBottom) {
+                    withFrameNanos { }
+                    scrollToTrueBottom(animate = false)
+                } else {
+                    val anchorIdx = TimelineProjector.findAnchorIndex(
+                        items = uniqueTimelineItems,
+                        anchorKey = scrollTracker.anchorKey,
+                        fallbackStepIdx = scrollTracker.anchorFallbackStepIdx
+                    )
+                    if (anchorIdx >= 0 && (anchorIdx != listState.firstVisibleItemIndex ||
+                            kotlin.math.abs(listState.firstVisibleItemScrollOffset - scrollTracker.anchorScrollOffset) > 4)
+                    ) {
+                        listState.scrollToItem(anchorIdx, scrollTracker.anchorScrollOffset)
+                    }
+                }
+            } else if (!scrollTracker.wasAwayFromBottom) {
+                scrollToTrueBottom(animate = oldItems.isNotEmpty() && uniqueTimelineItems.size > oldItems.size)
+            }
+        }
+
+        scrollTracker.prevItems = uniqueTimelineItems
+        withFrameNanos { }
+        val settledIdx = listState.firstVisibleItemIndex
+        val settledItem = uniqueTimelineItems.getOrNull(settledIdx)
+        scrollTracker.anchorKey = settledItem?.key
+        scrollTracker.anchorFallbackStepIdx = settledItem?.let { TimelineProjector.extractAnchorStepIndex(it) }
+        scrollTracker.anchorScrollOffset = listState.firstVisibleItemScrollOffset
+        scrollTracker.wasAwayFromBottom = isScrolledAwayFromBottom
     }
 
     val activeWorkspaceKeySet = remember(workspaces) {
@@ -828,8 +984,8 @@ fun WorkspaceScreen(
                 Column {
                     TopAppBar(
                         navigationIcon = {
-                            IconButton(onClick = onBack) {
-                                Icon(Icons.Rounded.ArrowBack, contentDescription = s.back, tint = AgyText)
+                            IconButton(onClick = { coroutineScope.launch { drawerState.open() } }) {
+                                Icon(Icons.Rounded.Menu, contentDescription = s.conversationsTitle, tint = AgyText)
                             }
                         },
                         title = {
@@ -864,10 +1020,10 @@ fun WorkspaceScreen(
                         },
                         actions = {
                             IconButton(
-                                onClick = { coroutineScope.launch { drawerState.open() } },
+                                onClick = onBack,
                                 modifier = Modifier.size(36.dp)
                             ) {
-                                Icon(Icons.Rounded.Forum, contentDescription = s.conversationsTitle, tint = AgyText, modifier = Modifier.size(19.dp))
+                                Icon(Icons.Rounded.Home, contentDescription = s.backToHome, tint = AgyMuted, modifier = Modifier.size(19.dp))
                             }
                             IconButton(
                                 onClick = onReconnect,
@@ -1136,14 +1292,28 @@ fun WorkspaceScreen(
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .background(chipColor.copy(alpha = 0.13f))
                                                 .border(1.dp, chipColor.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                                                .padding(start = 7.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                                                .padding(start = if (att.isImage) 4.dp else 7.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
                                         ) {
-                                            Icon(
-                                                imageVector = if (att.isImage) Icons.Rounded.Image else Icons.Rounded.InsertDriveFile,
-                                                contentDescription = null,
-                                                tint = chipColor,
-                                                modifier = Modifier.size(13.dp)
-                                            )
+                                            val thumbBmp = if (att.isImage && att.base64Data.isNotBlank()) {
+                                                rememberDecodedThumbnail(att.base64Data, maxSidePx = 120)
+                                            } else null
+                                            if (thumbBmp != null) {
+                                                Image(
+                                                    bitmap = thumbBmp,
+                                                    contentDescription = att.fileName,
+                                                    contentScale = ContentScale.Crop,
+                                                    modifier = Modifier
+                                                        .size(22.dp)
+                                                        .clip(RoundedCornerShape(5.dp))
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = if (att.isImage) Icons.Rounded.Image else Icons.Rounded.InsertDriveFile,
+                                                    contentDescription = null,
+                                                    tint = chipColor,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                            }
                                             Text(
                                                 text = "${att.fileName} (${kb}KB)",
                                                 color = AgyText,
@@ -1500,57 +1670,42 @@ fun WorkspaceScreen(
                     } else {
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            if (earliestLoadedStepIndex > 0) {
-                                item(key = "load_older_header") {
-                                    Box(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Surface(
-                                            shape = CircleShape,
-                                            color = AgyBubble,
-                                            modifier = Modifier
-                                                .border(1.dp, AgyBorder, CircleShape)
-                                                .clickable(enabled = !isLoadingOlderSteps) { onLoadOlderSteps() }
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(activeCascadeId) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Final)
+                                        val startY = down.position.y
+                                        var triggered = false
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Final)
+                                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                            if (!change.pressed) break
+                                            val dy = change.position.y - startY
+                                            if (!triggered &&
+                                                dy > 42f &&
+                                                !listState.canScrollBackward &&
+                                                latestEarliestStep > 0 &&
+                                                !latestIsLoadingOlder
                                             ) {
-                                                if (isLoadingOlderSteps) {
-                                                    CircularProgressIndicator(
-                                                        modifier = Modifier.size(13.dp),
-                                                        strokeWidth = 2.dp,
-                                                        color = AgyPrimary
-                                                    )
-                                                    Text(s.loadingOlderSteps, color = AgyPrimary, fontSize = 12.sp)
-                                                } else {
-                                                    Text(
-                                                        text = s.formatLoadOlder(earliestLoadedStepIndex, totalServerSteps),
-                                                        color = AgyPrimary,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = FontWeight.Medium
-                                                    )
-                                                }
+                                                triggered = true
+                                                latestOnLoadOlderSteps()
                                             }
                                         }
                                     }
-                                }
-                            }
-
-                            items(timelineItems.distinctBy { it.key }, key = { it.key }) { item ->
+                                },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(uniqueTimelineItems, key = { it.key }) { item ->
                                 TimelineItemView(
                                     item = item,
                                     defaultCollapseProcess = defaultCollapseProcess,
                                     onRespondInteraction = onRespondInteraction,
                                     onForkStep = onForkFromStep,
                                     onRequestRevertStep = { idx -> revertConfirmStepIndex = idx },
-                                    onOpenLocalFile = onOpenLocalFile
+                                    onOpenLocalFile = onOpenLocalFile,
+                                    onOpenUserMedia = onOpenUserMedia
                                 )
                             }
                         }
@@ -1558,7 +1713,7 @@ fun WorkspaceScreen(
                 }
 
                 AnimatedVisibility(
-                    visible = isScrolledAwayFromBottom && timelineItems.isNotEmpty(),
+                    visible = isScrolledAwayFromBottom && uniqueTimelineItems.isNotEmpty(),
                     enter = fadeIn(),
                     exit = fadeOut(),
                     modifier = Modifier
@@ -1572,8 +1727,8 @@ fun WorkspaceScreen(
                             .border(1.dp, AgyBorder, CircleShape)
                             .clickable {
                                 coroutineScope.launch {
-                                    val lastIdx = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                                    listState.animateScrollToItem(lastIdx)
+                                    scrollToTrueBottom(animate = true)
+                                    scrollTracker.wasAwayFromBottom = false
                                 }
                             }
                     ) {
@@ -2050,6 +2205,44 @@ private fun OutboxQueueBanner(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(label, color = col, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                     Text(entry.promptText, color = AgyBodyText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (entry.attachments.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            entry.attachments.take(4).forEach { att ->
+                                val thumb = if (att.isImage && att.base64Data.isNotBlank()) {
+                                    rememberDecodedThumbnail(att.base64Data, maxSidePx = 120)
+                                } else null
+                                if (thumb != null) {
+                                    Image(
+                                        bitmap = thumb,
+                                        contentDescription = att.fileName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(28.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .border(1.dp, AgyBorder, RoundedCornerShape(6.dp))
+                                    )
+                                } else {
+                                    Text(
+                                        text = att.fileName,
+                                        color = AgyMuted,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(AgySurface)
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
                 if (entry.deliveryState == OutboxDeliveryState.QUEUED_WAIT_IDLE) {
                     Text(
@@ -2203,14 +2396,20 @@ private fun TimelineItemView(
     onRespondInteraction: (PendingInteraction, Boolean, String, String?, String?, List<String>, String?) -> Unit,
     onForkStep: (Int) -> Unit,
     onRequestRevertStep: (Int) -> Unit,
-    onOpenLocalFile: (String) -> Unit
+    onOpenLocalFile: (String) -> Unit,
+    onOpenUserMedia: (UserMediaAttachment) -> Unit
 ) {
     val s = LocalAppStrings.current
     val clipboard = LocalClipboardManager.current
 
     when (item) {
         is TimelineItem.UserTurn -> {
-            val userText = item.step.userText.ifBlank { item.step.title }
+            val mediaItems = item.step.userMedia
+            val imageMedia = remember(mediaItems) { mediaItems.filter { it.isImage } }
+            val fileMedia = remember(mediaItems) { mediaItems.filterNot { it.isImage } }
+            val userText = item.step.userText.ifBlank {
+                if (mediaItems.isEmpty()) item.step.title else ""
+            }
             var copied by remember(item.key) { mutableStateOf(false) }
             LaunchedEffect(copied) {
                 if (copied) {
@@ -2221,45 +2420,101 @@ private fun TimelineItemView(
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Surface(
-                    color = AgyBubble,
-                    shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 4.dp),
-                    modifier = Modifier
-                        .fillMaxWidth(0.88f)
-                        .border(
-                            1.dp,
-                            AgyBorder,
-                            RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 4.dp)
-                        )
-                ) {
-                    Text(
-                        text = highlightPromptCapsules(userText),
-                        color = AgyText,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            clipboard.setText(AnnotatedString(userText))
-                            copied = true
+                if (imageMedia.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth(0.88f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        imageMedia.forEach { att ->
+                            UserMediaThumbnailCard(
+                                attachment = att,
+                                singleItem = imageMedia.size == 1,
+                                onClick = { onOpenUserMedia(att) }
+                            )
                         }
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                ) {
-                    Icon(
-                        imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                        contentDescription = s.copy,
-                        tint = if (copied) AgyGreen else AgySubMuted,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (copied) s.copied else s.copy, color = if (copied) AgyGreen else AgySubMuted, fontSize = 11.sp)
+                    }
+                }
+                if (fileMedia.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth(0.88f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        fileMedia.forEach { att ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(AgyBubble)
+                                    .border(1.dp, AgyBorder, RoundedCornerShape(10.dp))
+                                    .clickable { onOpenUserMedia(att) }
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.InsertDriveFile,
+                                    contentDescription = att.resolvedTitle,
+                                    tint = AgyPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = att.resolvedTitle,
+                                    color = AgyBodyText,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 160.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                if (userText.isNotBlank()) {
+                    Surface(
+                        color = AgyBubble,
+                        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 4.dp),
+                        modifier = Modifier
+                            .fillMaxWidth(0.88f)
+                            .border(
+                                1.dp,
+                                AgyBorder,
+                                RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 4.dp)
+                            )
+                    ) {
+                        Text(
+                            text = highlightPromptCapsules(userText),
+                            color = AgyText,
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable {
+                                clipboard.setText(AnnotatedString(userText))
+                                copied = true
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = s.copy,
+                            tint = if (copied) AgyGreen else AgySubMuted,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (copied) s.copied else s.copy, color = if (copied) AgyGreen else AgySubMuted, fontSize = 11.sp)
+                    }
                 }
             }
         }
@@ -2965,6 +3220,39 @@ private fun highlightPromptCapsules(text: String): AnnotatedString {
         if (idx < text.length) append(text.substring(idx))
     }
 }
+
+private class TimelineScrollTracker {
+    var cascadeId: String? = null
+    var settledBottom by mutableStateOf(false)
+    var prevItems: List<TimelineItem> = emptyList()
+    var anchorKey: String? = null
+    var anchorFallbackStepIdx: Int? = null
+    var anchorScrollOffset: Int = 0
+    var wasAwayFromBottom: Boolean = false
+    var autoPrefillCount: Int = 0
+
+    fun resetForCascade(nextCascadeId: String?) {
+        cascadeId = nextCascadeId
+        settledBottom = false
+        prevItems = emptyList()
+        anchorKey = null
+        anchorFallbackStepIdx = null
+        anchorScrollOffset = 0
+        wasAwayFromBottom = false
+        autoPrefillCount = 0
+    }
+}
+
+private data class TimelineObserverSnapshot(
+    val settledBottom: Boolean,
+    val firstIdx: Int,
+    val firstOffset: Int,
+    val canScrollBackward: Boolean,
+    val isAwayFromBottom: Boolean,
+    val earliestStepIndex: Int,
+    val isLoadingOlder: Boolean,
+    val itemCount: Int
+)
 
 private data class DrawerProjectGroup(
     val key: String,
@@ -4379,6 +4667,137 @@ private fun GroupedModelPickerSheet(
             }
 
             Spacer(Modifier.height(14.dp))
+        }
+    }
+}
+
+private object UserThumbBitmapCache {
+    private val cache = LruCache<String, ImageBitmap>(48)
+
+    fun get(key: String): ImageBitmap? = synchronized(cache) { cache.get(key) }
+
+    fun put(key: String, bitmap: ImageBitmap) {
+        synchronized(cache) {
+            cache.put(key, bitmap)
+        }
+    }
+}
+
+@Composable
+private fun rememberDecodedThumbnail(
+    base64: String,
+    maxSidePx: Int = 360
+): ImageBitmap? {
+    val cleanKey = remember(base64, maxSidePx) {
+        if (base64.isBlank()) "" else "${maxSidePx}:${base64.length}:${base64.hashCode()}"
+    }
+    val initial = remember(cleanKey) {
+        if (cleanKey.isBlank()) null else UserThumbBitmapCache.get(cleanKey)
+    }
+    val decoded by produceState(initialValue = initial, key1 = cleanKey) {
+        if (cleanKey.isBlank()) {
+            value = null
+            return@produceState
+        }
+        val cached = UserThumbBitmapCache.get(cleanKey)
+        if (cached != null) {
+            value = cached
+            return@produceState
+        }
+        val bmp = withContext(Dispatchers.Default) {
+            runCatching {
+                val cleanB64 = base64.substringAfter("base64,", base64).trim()
+                val raw = Base64.decode(cleanB64, Base64.DEFAULT)
+                if (raw.isEmpty()) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+                var sample = 1
+                while (bounds.outWidth / sample > maxSidePx * 2 ||
+                    bounds.outHeight / sample > maxSidePx * 2
+                ) {
+                    sample *= 2
+                }
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                BitmapFactory.decodeByteArray(raw, 0, raw.size, opts)?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (bmp != null) {
+            UserThumbBitmapCache.put(cleanKey, bmp)
+        }
+        value = bmp
+    }
+    return decoded
+}
+
+@Composable
+private fun UserMediaThumbnailCard(
+    attachment: UserMediaAttachment,
+    singleItem: Boolean,
+    onClick: () -> Unit
+) {
+    val b64 = attachment.previewBase64
+    val thumbBmp = rememberDecodedThumbnail(b64, maxSidePx = 360)
+    val canOpen = b64.isNotBlank() || attachment.remoteUri.isNotBlank()
+    val cardHeight = if (singleItem) 124.dp else 96.dp
+    val cardWidth = if (singleItem) {
+        if (thumbBmp != null && thumbBmp.height > 0) {
+            val ratio = thumbBmp.width.toFloat() / thumbBmp.height.toFloat()
+            (124f * ratio).coerceIn(84f, 210f).dp
+        } else {
+            116.dp
+        }
+    } else {
+        96.dp
+    }
+
+    Box(
+        modifier = Modifier
+            .width(cardWidth)
+            .height(cardHeight)
+            .clip(RoundedCornerShape(14.dp))
+            .background(AgyBubble)
+            .border(1.dp, AgyBorder, RoundedCornerShape(14.dp))
+            .clickable(enabled = canOpen, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (thumbBmp != null) {
+            Image(
+                bitmap = thumbBmp,
+                contentDescription = attachment.resolvedTitle,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Column(
+                modifier = Modifier.padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                if (attachment.remoteUri.isNotBlank() && attachment.previewBase64.isBlank()) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = AgyCyan
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = attachment.resolvedTitle,
+                        tint = AgyCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Text(
+                    text = attachment.resolvedTitle,
+                    color = AgyMuted,
+                    fontSize = 10.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

@@ -1146,6 +1146,142 @@ class ProtocolAndCryptoTest {
         }
     }
 
+    @Test
+    fun `timeline prepend detection and scroll anchor preserve visible item across merged prepends`() {
+        val tailSteps = listOf(
+            CascadeStepItem(index = 40, kind = StepKind.RUN_COMMAND, status = StepStatus.DONE, title = "Run test"),
+            CascadeStepItem(index = 41, kind = StepKind.PLANNER_RESPONSE, status = StepStatus.DONE, responseText = "All good")
+        )
+        val initialItems = TimelineProjector.buildDisplayItems(tailSteps, isCascadeRunning = false)
+        assertEquals(2, initialItems.size)
+        val anchorItem = initialItems[0]
+        val anchorKey = anchorItem.key
+        val fallbackIdx = TimelineProjector.extractAnchorStepIndex(anchorItem)
+
+        // Prepend earlier steps directly before existing EvidenceGroup (merges group_40_40 -> group_38_40!)
+        val expandedSteps = listOf(
+            CascadeStepItem(index = 37, kind = StepKind.USER_INPUT, status = StepStatus.DONE, userText = "Earlier prompt"),
+            CascadeStepItem(index = 38, kind = StepKind.VIEW_FILE, status = StepStatus.DONE, filePath = "a.kt"),
+            CascadeStepItem(index = 39, kind = StepKind.GREP_SEARCH, status = StepStatus.DONE)
+        ) + tailSteps
+        val afterPrepend = TimelineProjector.buildDisplayItems(expandedSteps, isCascadeRunning = false)
+
+        assertTrue(TimelineProjector.isPrependUpdate(initialItems, afterPrepend))
+        assertEquals(3, afterPrepend.size)
+        val restoredIdx = TimelineProjector.findAnchorIndex(afterPrepend, anchorKey, fallbackIdx)
+        assertEquals(1, restoredIdx)
+        assertFalse(TimelineProjector.isPrependUpdate(afterPrepend, afterPrepend + listOf(
+            TimelineItem.UserTurn(CascadeStepItem(index = 42, kind = StepKind.USER_INPUT, status = StepStatus.DONE, userText = "Next"))
+        )))
+    }
+
+    @Test
+    fun `userInput media and images decode in both Connect-JSON and binary protobuf and survive timeline projection`() {
+        val samplePngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val sampleB64 = Base64.getEncoder().encodeToString(samplePngBytes)
+        val thumbBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte())
+        val thumbB64 = Base64.getEncoder().encodeToString(thumbBytes)
+
+        // 1. Connect-JSON step with media[] (inline + remote uri + thumbnail) & images[]
+        val jsonPayload = """
+            {
+              "steps": [
+                {
+                  "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                  "status": "CORTEX_STEP_STATUS_DONE",
+                  "userInput": {
+                    "items": [{"text": "Look at screenshot"}],
+                    "clientMessageId": "cmid-json-1",
+                    "media": [
+                      {
+                        "mimeType": "image/png",
+                        "inlineData": "$sampleB64",
+                        "thumbnail": "$thumbB64",
+                        "description": "shot.png",
+                        "uri": "file:///C:/Users/drq/.gemini/antigravity/brain/cid/.user_uploaded/uploaded_1.jpg"
+                      }
+                    ],
+                    "images": [
+                      {
+                        "base64Data": "$sampleB64",
+                        "mimeType": "image/png",
+                        "caption": "legacy.png"
+                      }
+                    ]
+                  }
+                },
+                {
+                  "type": "CORTEX_STEP_TYPE_USER_INPUT",
+                  "status": "CORTEX_STEP_STATUS_DONE",
+                  "userInput": {
+                    "media": [
+                      {
+                        "mimeType": "image/jpeg",
+                        "uri": "file:///tmp/image_only.jpg"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsedJsonSteps = AntigravityProto.parseCascadeTrajectoryStepsJson(jsonPayload, "traj-1", offset = 10)
+        assertEquals(2, parsedJsonSteps.size)
+        val first = parsedJsonSteps[0]
+        assertEquals("Look at screenshot", first.userText)
+        assertEquals("cmid-json-1", first.clientMessageId)
+        assertEquals(2, first.userMedia.size)
+        assertEquals("image/png", first.userMedia[0].mimeType)
+        assertEquals(sampleB64, first.userMedia[0].inlineBase64)
+        assertEquals(thumbB64, first.userMedia[0].thumbnailBase64)
+        assertEquals(thumbB64, first.userMedia[0].previewBase64)
+        assertEquals(sampleB64, first.userMedia[0].fullBase64)
+        assertTrue(first.userMedia[0].isImage)
+        assertEquals("shot.png", first.userMedia[0].description)
+        assertEquals("legacy.png", first.userMedia[1].resolvedTitle)
+
+        // Even image-only USER_INPUT with empty text projects into TimelineItem.UserTurn
+        val timeline = TimelineProjector.buildDisplayItems(parsedJsonSteps, isCascadeRunning = false)
+        assertEquals(2, timeline.size)
+        val imgOnlyTurn = timeline[1] as TimelineItem.UserTurn
+        assertEquals("image_only.jpg", imgOnlyTurn.step.userMedia.first().resolvedTitle)
+        assertEquals("file:///tmp/image_only.jpg", imgOnlyTurn.step.userMedia.first().remoteUri)
+
+        // 2. Binary Protobuf CortexStepUserInput (step field 19 -> media 9, images 5, client_message_id 19)
+        val stepBytes = WireCodec.ProtoWriter().apply {
+            writeInt32(1, 14) // CORTEX_STEP_TYPE_USER_INPUT
+            writeInt32(4, 3)  // DONE
+            writeMessage(19) {
+                writeString(2, "Proto photo")
+                writeMessage(9) {
+                    writeString(1, "image/jpeg")
+                    writeBytes(2, samplePngBytes)
+                    writeString(4, "proto_shot.jpg")
+                    writeString(5, "file:///tmp/proto_shot.jpg")
+                    writeBytes(6, thumbBytes)
+                    writeString(9, "proto_shot.jpg")
+                    writeString(25, "file:///tmp/src.jpg")
+                }
+                writeMessage(5) {
+                    writeString(1, sampleB64)
+                    writeString(2, "image/png")
+                    writeString(3, "proto_legacy.png")
+                }
+                writeString(19, "cmid-proto-9")
+            }
+        }.toByteArray()
+        val decodedProto = AntigravityProto.decodeStepProto(index = 7, trajectoryId = "traj-p", stepBytes = stepBytes)
+        assertEquals(StepKind.USER_INPUT, decodedProto.kind)
+        assertEquals("Proto photo", decodedProto.userText)
+        assertEquals("cmid-proto-9", decodedProto.clientMessageId)
+        assertEquals(2, decodedProto.userMedia.size)
+        assertEquals(sampleB64, decodedProto.userMedia[0].inlineBase64)
+        assertEquals(thumbB64, decodedProto.userMedia[0].thumbnailBase64)
+        assertEquals("proto_shot.jpg", decodedProto.userMedia[0].resolvedTitle)
+        assertEquals("file:///tmp/proto_shot.jpg", decodedProto.userMedia[0].remoteUri)
+        assertEquals("proto_legacy.png", decodedProto.userMedia[1].resolvedTitle)
+    }
+
     private fun p1363ToDer(sig: ByteArray): ByteArray {
         fun encodeInt(raw: ByteArray): ByteArray {
             var start = 0

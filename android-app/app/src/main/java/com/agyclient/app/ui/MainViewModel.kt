@@ -43,6 +43,7 @@ import com.agyclient.app.data.TimelineItem
 import com.agyclient.app.data.TimelineProjector
 import com.agyclient.app.data.TransportKind
 import com.agyclient.app.data.UsageSnapshot
+import com.agyclient.app.data.UserMediaAttachment
 import com.agyclient.app.data.WorkspaceFileItem
 import com.agyclient.app.diag.ArtifactDownloader
 import com.agyclient.app.diag.ConnectionLogEntry
@@ -310,9 +311,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var promptEnsureJob: Job? = null
     private var artifactsJob: Job? = null
     private var previewJob: Job? = null
+    private var mediaHydrationJob: Job? = null
     private var usageJob: Job? = null
     private var fileSearchJob: Job? = null
     private var outboxDrainJob: Job? = null
+
+    private val sentMediaByClientMsgId = ConcurrentHashMap<String, List<UserMediaAttachment>>()
+    private val sentMediaByPromptKey = ConcurrentHashMap<String, List<UserMediaAttachment>>()
+    private val hydratedThumbByUri = ConcurrentHashMap<String, String>()
+    private val hydratedBytesByUri = ConcurrentHashMap<String, ByteArray>()
+    private val hydratingMediaUris = ConcurrentHashMap.newKeySet<String>()
+    private val failedMediaUris = ConcurrentHashMap.newKeySet<String>()
     private var ensuredPromptCascadeKey: String? = null
     private var activeSubscriberId: String = UUID.randomUUID().toString()
     private var userSelectedExplicitly: Boolean = false
@@ -559,6 +568,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (hitCount > 0) return
         }
         _outboxMessages.value = outboxStore.markSending(entry.id)
+        rememberSentMedia(entry)
         try {
             rpcClient.sendUserMessage(
                 instanceUuid = entry.instanceUuid,
@@ -1155,6 +1165,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         promptEnsureJob?.cancel()
         artifactsJob?.cancel()
         previewJob?.cancel()
+        mediaHydrationJob?.cancel()
+        hydratingMediaUris.clear()
+        failedMediaUris.clear()
         usageJob?.cancel()
         ensuredPromptCascadeKey = null
         userSelectedExplicitly = initialCascadeId != null
@@ -1247,6 +1260,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         promptEnsureJob?.cancel()
         artifactsJob?.cancel()
         previewJob?.cancel()
+        mediaHydrationJob?.cancel()
+        hydratingMediaUris.clear()
+        failedMediaUris.clear()
+        hydratedThumbByUri.clear()
+        hydratedBytesByUri.clear()
         usageJob?.cancel()
         rpcClient.disconnectMesh()
         _activeHost.value = null
@@ -2078,7 +2096,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _cascadeRunStatus.value == CascadeRunStatus.BUSY
                 val chosenMode = overrideMode ?: _sendDispatchMode.value
                 if (runningNow && chosenMode == SendDispatchMode.QUEUE) {
-                    outboxStore.enqueue(
+                    val queuedEntry = outboxStore.enqueue(
                         cascadeId = cid,
                         instanceUuid = uuid,
                         promptText = trimmed,
@@ -2090,6 +2108,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         attachments = attachments,
                         orchestratorOptions = activeOrchOptions
                     )
+                    rememberSentMedia(queuedEntry)
                     _outboxMessages.value = outboxStore.loadAll()
                     ConnectionLogStore.info("VM", "Queued message behind running turn (cid=${cid.take(8)}, len=${trimmed.length}, att=${attachments.size})")
                     return@launch
@@ -2107,6 +2126,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     attachments = attachments,
                     orchestratorOptions = activeOrchOptions
                 )
+                rememberSentMedia(entry)
                 _outboxMessages.value = outboxStore.loadAll()
                 ConnectionLogStore.info("VM", "Dispatching message immediately (mode=${chosenMode.name}, running=$runningNow, att=${attachments.size})")
                 dispatchOutboxEntry(entry)
@@ -2502,16 +2522,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 val resolvedTitle = payload.fileName.ifBlank { displayTitle }
                 val resolvedMime = ArtifactDownloader.guessMimeType(resolvedTitle)
+                val isImg = ArtifactDownloader.isImageFileName(resolvedTitle) || isImageMagicBytes(payload.rawBytes)
                 _artifactPreview.value = ArtifactPreviewState(
                     uri = payload.uri,
                     title = resolvedTitle,
                     mimeType = resolvedMime,
                     sizeBytes = payload.sizeBytes,
                     isLoading = false,
-                    textContent = payload.textContent ?: fallbackText,
+                    textContent = if (!isImg) (payload.textContent ?: fallbackText) else null,
                     rawBytes = payload.rawBytes,
-                    isImage = ArtifactDownloader.isImageFileName(resolvedTitle),
-                    isMarkdown = ArtifactDownloader.isMarkdownFileName(resolvedTitle),
+                    isImage = isImg,
+                    isMarkdown = !isImg && ArtifactDownloader.isMarkdownFileName(resolvedTitle),
                     truncated = payload.truncated
                 )
             } catch (c: CancellationException) {
@@ -2540,8 +2561,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openUserMediaPreview(media: UserMediaAttachment) {
+        val title = media.resolvedTitle
+        val mime = media.mimeType.ifBlank { ArtifactDownloader.guessMimeType(title) }
+        val fullB64 = media.inlineBase64
+        val cachedRemoteBytes = media.remoteUri.takeIf { it.isNotBlank() }?.let { hydratedBytesByUri[it] }
+        val inlineBytes = when {
+            fullB64.isNotBlank() -> runCatching { Base64.decode(fullB64, Base64.DEFAULT) }.getOrNull()
+            cachedRemoteBytes != null && cachedRemoteBytes.isNotEmpty() -> cachedRemoteBytes
+            media.remoteUri.isBlank() && media.thumbnailBase64.isNotBlank() ->
+                runCatching { Base64.decode(media.thumbnailBase64, Base64.DEFAULT) }.getOrNull()
+            else -> null
+        }
+        if (inlineBytes != null && inlineBytes.isNotEmpty()) {
+            previewJob?.cancel()
+            val isImg = media.isImage || isImageMagicBytes(inlineBytes)
+            _artifactPreview.value = ArtifactPreviewState(
+                uri = media.remoteUri.ifBlank { "inline://$title" },
+                title = title,
+                mimeType = mime,
+                sizeBytes = inlineBytes.size.toLong(),
+                isLoading = false,
+                textContent = if (!isImg) ArtifactDownloader.decodeTextIfTextual(inlineBytes, title) else null,
+                rawBytes = inlineBytes,
+                isImage = isImg,
+                isMarkdown = !isImg && ArtifactDownloader.isMarkdownFileName(title)
+            )
+            return
+        }
+        if (media.remoteUri.isNotBlank()) {
+            openLocalFilePreview(media.remoteUri)
+        }
+    }
+
     fun retryArtifactPreview() {
         val current = _artifactPreview.value ?: return
+        if (current.uri.startsWith("inline://")) return
         openLocalFilePreview(current.uri)
     }
 
@@ -2688,7 +2743,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val tailStart = when {
                     highestLoaded >= 20 -> (highestLoaded - 15).coerceAtLeast(0)
                     lastUserPromptStepIndex != null && knownStepCount > winSize &&
-                        (knownStepCount - lastUserPromptStepIndex) in 1..150 -> lastUserPromptStepIndex
+                        (knownStepCount - lastUserPromptStepIndex) in 1..150 ->
+                        minOf(lastUserPromptStepIndex, (knownStepCount - winSize).coerceAtLeast(0))
                     else -> -winSize
                 }
                 activeSubscriberId = "agy-${UUID.randomUUID()}"
@@ -2936,10 +2992,187 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         rebuildTimeline(sorted)
     }
 
+    private fun rememberSentMedia(entry: OutboxMessage) {
+        val mediaItems = entry.attachments
+            .filter { it.inlineText == null && it.base64Data.isNotBlank() }
+            .map { att ->
+                UserMediaAttachment(
+                    mimeType = att.mimeType.ifBlank { "image/jpeg" },
+                    displayName = att.fileName,
+                    description = att.fileName,
+                    inlineBase64 = att.base64Data
+                )
+            }
+        if (mediaItems.isEmpty()) return
+        if (sentMediaByClientMsgId.size > 80) sentMediaByClientMsgId.clear()
+        if (sentMediaByPromptKey.size > 80) sentMediaByPromptKey.clear()
+        if (entry.clientMessageId.isNotBlank()) {
+            sentMediaByClientMsgId[entry.clientMessageId] = mediaItems
+        }
+        val cleanPrompt = entry.promptText.trim()
+        if (cleanPrompt.isNotBlank()) {
+            sentMediaByPromptKey["${entry.cascadeId}|$cleanPrompt"] = mediaItems
+        }
+    }
+
+    private fun enrichUserMediaSteps(
+        sortedSteps: List<CascadeStepItem>
+    ): Pair<List<CascadeStepItem>, List<String>> {
+        val cid = _activeCascadeId.value.orEmpty()
+        val pendingRemoteUris = LinkedHashSet<String>()
+        val enriched = sortedSteps.map { step ->
+            if (step.kind != StepKind.USER_INPUT) return@map step
+            val cachedSent = step.clientMessageId.takeIf { it.isNotBlank() }
+                ?.let { sentMediaByClientMsgId[it] }
+                ?: sentMediaByPromptKey["$cid|${step.userText.trim()}"]
+            var mergedMedia = when {
+                step.userMedia.isEmpty() && cachedSent != null -> cachedSent
+                step.userMedia.isNotEmpty() && cachedSent != null -> step.userMedia.mapIndexed { idx, srv ->
+                    val sent = cachedSent.getOrNull(idx)
+                    if (sent != null && srv.inlineBase64.isBlank()) {
+                        srv.copy(
+                            inlineBase64 = sent.inlineBase64,
+                            displayName = srv.displayName.ifBlank { sent.displayName }
+                        )
+                    } else srv
+                }
+                else -> step.userMedia
+            }
+            if (mergedMedia.isNotEmpty()) {
+                mergedMedia = mergedMedia.map { m ->
+                    val rUri = m.remoteUri
+                    if (m.previewBase64.isBlank() && rUri.isNotBlank() && m.isImage) {
+                        val thumb = hydratedThumbByUri[rUri]
+                        if (!thumb.isNullOrBlank()) {
+                            m.copy(thumbnailBase64 = thumb)
+                        } else {
+                            if (!failedMediaUris.contains(rUri) && !hydratingMediaUris.contains(rUri)) {
+                                pendingRemoteUris.add(rUri)
+                            }
+                            m
+                        }
+                    } else m
+                }
+            }
+            if (mergedMedia == step.userMedia) step else step.copy(userMedia = mergedMedia)
+        }
+        return enriched to pendingRemoteUris.toList()
+    }
+
+    private fun scheduleMediaThumbnailHydration(uris: List<String>) {
+        if (uris.isEmpty()) return
+        val uuid = _activeInstanceUuid.value?.takeIf { it.isNotBlank() } ?: return
+        val cid = _activeCascadeId.value.orEmpty()
+        val ws = _workspaces.value.firstOrNull().orEmpty()
+        val queued = uris.filter { hydratingMediaUris.add(it) }
+        if (queued.isEmpty()) return
+
+        mediaHydrationJob = viewModelScope.launch {
+            var updatedAny = false
+            withContext(Dispatchers.IO) {
+                for (uri in queued) {
+                    try {
+                        val payload = rpcClient.readRemoteFile(
+                            instanceUuid = uuid,
+                            cascadeId = cid,
+                            rawPathOrUri = uri,
+                            workspaceUri = ws
+                        )
+                        if (payload.rawBytes.isNotEmpty()) {
+                            if (hydratedBytesByUri.size > 40) hydratedBytesByUri.clear()
+                            if (payload.rawBytes.size <= 8 * 1024 * 1024) {
+                                hydratedBytesByUri[uri] = payload.rawBytes
+                            }
+                            val thumbB64 = encodeThumbnailBase64(payload.rawBytes, maxDimPx = 360)
+                            if (thumbB64.isNotBlank()) {
+                                if (hydratedThumbByUri.size > 80) hydratedThumbByUri.clear()
+                                hydratedThumbByUri[uri] = thumbB64
+                                updatedAny = true
+                            } else {
+                                failedMediaUris.add(uri)
+                            }
+                        } else {
+                            failedMediaUris.add(uri)
+                        }
+                    } catch (c: CancellationException) {
+                        hydratingMediaUris.remove(uri)
+                        throw c
+                    } catch (_: Throwable) {
+                        failedMediaUris.add(uri)
+                    } finally {
+                        hydratingMediaUris.remove(uri)
+                    }
+                }
+            }
+            if (updatedAny && _activeCascadeId.value == cid) {
+                rebuildTimeline()
+            }
+        }
+    }
+
+    private fun encodeThumbnailBase64(raw: ByteArray, maxDimPx: Int): String {
+        if (raw.isEmpty()) return ""
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(raw, 0, raw.size, bounds)
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w <= 0 || h <= 0) return ""
+        var sample = 1
+        while (w / sample > maxDimPx * 2 || h / sample > maxDimPx * 2) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val decoded = BitmapFactory.decodeByteArray(raw, 0, raw.size, opts) ?: return ""
+        val scale = minOf(maxDimPx.toFloat() / decoded.width, maxDimPx.toFloat() / decoded.height, 1f)
+        val target = if (scale < 0.99f) {
+            Bitmap.createScaledBitmap(
+                decoded,
+                (decoded.width * scale).toInt().coerceAtLeast(1),
+                (decoded.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            decoded
+        }
+        return try {
+            val out = ByteArrayOutputStream()
+            target.compress(Bitmap.CompressFormat.JPEG, 78, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } finally {
+            if (target !== decoded) target.recycle()
+            decoded.recycle()
+        }
+    }
+
+    private fun isImageMagicBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 4) return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true
+        if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true
+        if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return true
+        if (b0 == 0x42 && b1 == 0x4D) return true
+        if (bytes.size >= 12 &&
+            b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 &&
+            (bytes[8].toInt() and 0xFF) == 0x57 && (bytes[9].toInt() and 0xFF) == 0x45 &&
+            (bytes[10].toInt() and 0xFF) == 0x42 && (bytes[11].toInt() and 0xFF) == 0x50
+        ) return true
+        return false
+    }
+
     private fun rebuildTimeline(sortedSteps: List<CascadeStepItem> = _steps.value) {
         val running = _cascadeRunStatus.value == CascadeRunStatus.RUNNING ||
             _cascadeRunStatus.value == CascadeRunStatus.BUSY
-        _timelineItems.value = TimelineProjector.buildDisplayItems(sortedSteps, isCascadeRunning = running)
+        val (enrichedSteps, pendingMediaUris) = enrichUserMediaSteps(sortedSteps)
+        _timelineItems.value = TimelineProjector.buildDisplayItems(enrichedSteps, isCascadeRunning = running)
+        if (pendingMediaUris.isNotEmpty()) {
+            scheduleMediaThumbnailHydration(pendingMediaUris)
+        }
     }
 
     override fun onCleared() {
@@ -2953,6 +3186,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         promptEnsureJob?.cancel()
         artifactsJob?.cancel()
         previewJob?.cancel()
+        mediaHydrationJob?.cancel()
         usageJob?.cancel()
         fileSearchJob?.cancel()
         outboxDrainJob?.cancel()

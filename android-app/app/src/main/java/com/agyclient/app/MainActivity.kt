@@ -374,6 +374,7 @@ class MainActivity : ComponentActivity() {
                                 viewModel.loadArtifacts()
                             },
                             onOpenLocalFile = { path -> viewModel.openLocalFilePreview(path) },
+                            onOpenUserMedia = { media -> viewModel.openUserMediaPreview(media) },
                             usageSnapshot = usageSnapshot,
                             isRefreshingUsage = isRefreshingUsage,
                             onRefreshUsage = { viewModel.refreshUsageStats() },

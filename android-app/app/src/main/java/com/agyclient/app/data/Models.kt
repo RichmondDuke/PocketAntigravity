@@ -365,6 +365,45 @@ sealed class PendingInteraction {
     ) : PendingInteraction()
 }
 
+data class UserMediaAttachment(
+    val mimeType: String = "image/jpeg",
+    val displayName: String = "",
+    val description: String = "",
+    val uri: String = "",
+    val inlineBase64: String = "",
+    val thumbnailBase64: String = "",
+    val sourceUri: String = ""
+) {
+    val remoteUri: String
+        get() = uri.ifBlank { sourceUri }
+
+    val resolvedTitle: String
+        get() = displayName
+            .ifBlank { description }
+            .ifBlank {
+                remoteUri.removePrefix("file:///").replace('\\', '/').substringAfterLast('/')
+            }
+            .ifBlank { if (isImage) "image.jpg" else "attachment" }
+
+    val isImage: Boolean
+        get() {
+            if (mimeType.startsWith("image/", ignoreCase = true)) return true
+            val ext = resolvedTitle.substringAfterLast('.', "").lowercase()
+            return ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+        }
+
+    val previewBase64: String
+        get() = thumbnailBase64.ifBlank { inlineBase64 }
+
+    val fullBase64: String
+        get() = inlineBase64.ifBlank { thumbnailBase64 }
+
+    val identityKey: String
+        get() = remoteUri.ifBlank {
+            "${mimeType}|${resolvedTitle}|${fullBase64.length}:${fullBase64.hashCode()}"
+        }
+}
+
 data class CascadeStepItem(
     val index: Int,
     val kind: StepKind,
@@ -388,7 +427,8 @@ data class CascadeStepItem(
     val sourceTrajectoryId: String = "",
     val sourceStepIndex: Int? = null,
     val clientMessageId: String = "",
-    val artifactUris: List<String> = emptyList()
+    val artifactUris: List<String> = emptyList(),
+    val userMedia: List<UserMediaAttachment> = emptyList()
 ) {
     val isActive: Boolean
         get() = status == StepStatus.RUNNING || status == StepStatus.GENERATING || status == StepStatus.PENDING
@@ -709,7 +749,7 @@ object TimelineProjector {
                     flushBuffer(step)
                     absorbedThoughts.clear()
                     absorbedThinkSec = 0
-                    if (step.userText.isNotBlank() || step.title.isNotBlank()) {
+                    if (step.userText.isNotBlank() || step.title.isNotBlank() || step.userMedia.isNotEmpty()) {
                         result.add(TimelineItem.UserTurn(step))
                     }
                 }
@@ -824,6 +864,48 @@ object TimelineProjector {
         }
 
         return result
+    }
+
+    fun extractAnchorStepIndex(item: TimelineItem): Int? = when (item) {
+        is TimelineItem.UserTurn -> item.step.index
+        is TimelineItem.AssistantReply -> item.step.index
+        is TimelineItem.TaskCard -> item.step.index
+        is TimelineItem.ErrorCard -> item.step.index
+        is TimelineItem.ApprovalCard -> item.step.index
+        is TimelineItem.EvidenceGroup -> item.steps.lastOrNull()?.index
+    }
+
+    fun findAnchorIndex(
+        items: List<TimelineItem>,
+        anchorKey: String?,
+        fallbackStepIdx: Int?
+    ): Int {
+        if (!anchorKey.isNullOrBlank()) {
+            val byKey = items.indexOfFirst { it.key == anchorKey }
+            if (byKey >= 0) return byKey
+        }
+        if (fallbackStepIdx != null) {
+            return items.indexOfFirst { item ->
+                when (item) {
+                    is TimelineItem.UserTurn -> item.step.index == fallbackStepIdx
+                    is TimelineItem.AssistantReply -> item.step.index == fallbackStepIdx
+                    is TimelineItem.TaskCard -> item.step.index == fallbackStepIdx
+                    is TimelineItem.ErrorCard -> item.step.index == fallbackStepIdx
+                    is TimelineItem.ApprovalCard -> item.step.index == fallbackStepIdx
+                    is TimelineItem.EvidenceGroup -> item.steps.any { it.index == fallbackStepIdx }
+                }
+            }
+        }
+        return -1
+    }
+
+    fun isPrependUpdate(
+        oldItems: List<TimelineItem>,
+        newItems: List<TimelineItem>
+    ): Boolean {
+        if (oldItems.isEmpty() || newItems.isEmpty()) return false
+        if (newItems.first().key == oldItems.first().key) return false
+        return newItems.size >= oldItems.size
     }
 }
 
@@ -1009,6 +1091,48 @@ data class ArtifactItem(
         result = 31 * result + (contentText?.hashCode() ?: 0)
         result = 31 * result + (contentBytes?.contentHashCode() ?: 0)
         return result
+    }
+
+    fun extractAnchorStepIndex(item: TimelineItem): Int? = when (item) {
+        is TimelineItem.UserTurn -> item.step.index
+        is TimelineItem.AssistantReply -> item.step.index
+        is TimelineItem.TaskCard -> item.step.index
+        is TimelineItem.ErrorCard -> item.step.index
+        is TimelineItem.ApprovalCard -> item.step.index
+        is TimelineItem.EvidenceGroup -> item.steps.lastOrNull()?.index
+    }
+
+    fun findAnchorIndex(
+        items: List<TimelineItem>,
+        anchorKey: String?,
+        fallbackStepIdx: Int?
+    ): Int {
+        if (!anchorKey.isNullOrBlank()) {
+            val byKey = items.indexOfFirst { it.key == anchorKey }
+            if (byKey >= 0) return byKey
+        }
+        if (fallbackStepIdx != null) {
+            return items.indexOfFirst { item ->
+                when (item) {
+                    is TimelineItem.UserTurn -> item.step.index == fallbackStepIdx
+                    is TimelineItem.AssistantReply -> item.step.index == fallbackStepIdx
+                    is TimelineItem.TaskCard -> item.step.index == fallbackStepIdx
+                    is TimelineItem.ErrorCard -> item.step.index == fallbackStepIdx
+                    is TimelineItem.ApprovalCard -> item.step.index == fallbackStepIdx
+                    is TimelineItem.EvidenceGroup -> item.steps.any { it.index == fallbackStepIdx }
+                }
+            }
+        }
+        return -1
+    }
+
+    fun isPrependUpdate(
+        oldItems: List<TimelineItem>,
+        newItems: List<TimelineItem>
+    ): Boolean {
+        if (oldItems.isEmpty() || newItems.isEmpty()) return false
+        if (newItems.first().key == oldItems.first().key) return false
+        return newItems.size >= oldItems.size
     }
 }
 

@@ -23,6 +23,7 @@ import com.agyclient.app.data.StepStatus
 import com.agyclient.app.data.StreamUsageUpdate
 import com.agyclient.app.data.UsageFormatters
 import com.agyclient.app.data.UsageSnapshot
+import com.agyclient.app.data.UserMediaAttachment
 import com.agyclient.app.data.WorkspaceFileItem
 import com.agyclient.app.diag.ArtifactDownloader
 import org.json.JSONArray
@@ -573,8 +574,10 @@ object AntigravityProto {
         var additions = 0
         var deletions = 0
         var sawWriteToFile = false
+        var clientMsgId = ""
         var pending: PendingInteraction? = null
         val artifactUris = ArrayList<String>()
+        val userMedia = ArrayList<UserMediaAttachment>()
 
         for (f in fields) {
             when (f.fieldNumber) {
@@ -646,6 +649,9 @@ object AntigravityProto {
                                 val itemFields = WireCodec.ProtoReader(u.bytes).readAll()
                                 itemFields.firstOrNull { it.fieldNumber == 1 }?.asString()?.let { chunks.add(it) }
                             }
+                            5 -> decodeImageDataProto(u.bytes)?.let { userMedia.add(it) }
+                            9 -> decodeMediaProto(u.bytes)?.let { userMedia.add(it) }
+                            19 -> if (clientMsgId.isBlank()) clientMsgId = u.asString()
                         }
                     }
                     userText = when {
@@ -812,7 +818,9 @@ object AntigravityProto {
             thinkingDurationSec = thinkDurSec,
             additions = additions,
             deletions = deletions,
-            artifactUris = artifactUris.distinct()
+            clientMessageId = clientMsgId,
+            artifactUris = artifactUris.distinct(),
+            userMedia = userMedia.distinctBy { it.identityKey }
         )
     }
 
@@ -972,6 +980,67 @@ object AntigravityProto {
             }
         }
         return userMsg.ifBlank { shortErr }.ifBlank { fullErr }
+    }
+
+    private fun decodeMediaProto(bytes: ByteArray): UserMediaAttachment? {
+        if (bytes.isEmpty()) return null
+        val fields = WireCodec.ProtoReader(bytes).readAll()
+        var mimeType = ""
+        var inlineBase64 = ""
+        var description = ""
+        var uri = ""
+        var thumbnailBase64 = ""
+        var displayName = ""
+        var sourceUri = ""
+        for (f in fields) {
+            when (f.fieldNumber) {
+                1 -> mimeType = f.asString()
+                2 -> if (f.bytes.isNotEmpty()) inlineBase64 = WireCodec.b64Encode(f.bytes)
+                4 -> description = f.asString()
+                5 -> uri = f.asString()
+                6 -> if (f.bytes.isNotEmpty()) thumbnailBase64 = WireCodec.b64Encode(f.bytes)
+                9 -> displayName = f.asString()
+                25 -> sourceUri = f.asString()
+            }
+        }
+        if (inlineBase64.isBlank() && thumbnailBase64.isBlank() && uri.isBlank() &&
+            sourceUri.isBlank() && displayName.isBlank() && description.isBlank()
+        ) {
+            return null
+        }
+        return UserMediaAttachment(
+            mimeType = mimeType.ifBlank { "image/jpeg" },
+            displayName = displayName,
+            description = description,
+            uri = uri,
+            inlineBase64 = inlineBase64,
+            thumbnailBase64 = thumbnailBase64,
+            sourceUri = sourceUri
+        )
+    }
+
+    private fun decodeImageDataProto(bytes: ByteArray): UserMediaAttachment? {
+        if (bytes.isEmpty()) return null
+        val fields = WireCodec.ProtoReader(bytes).readAll()
+        var base64Data = ""
+        var mimeType = ""
+        var caption = ""
+        var uri = ""
+        for (f in fields) {
+            when (f.fieldNumber) {
+                1 -> base64Data = f.asString()
+                2 -> mimeType = f.asString()
+                3 -> caption = f.asString()
+                4 -> uri = f.asString()
+            }
+        }
+        if (base64Data.isBlank() && uri.isBlank() && caption.isBlank()) return null
+        return UserMediaAttachment(
+            mimeType = mimeType.ifBlank { "image/png" },
+            description = caption,
+            uri = uri,
+            inlineBase64 = base64Data
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -1916,7 +1985,7 @@ object AntigravityProto {
             s.has("source_step_index") -> s.optInt("source_step_index")
             else -> null
         }
-        val clientMsgId = meta?.optString("clientMessageId", "")
+        var clientMsgId = meta?.optString("clientMessageId", "")
             ?.ifBlank { s.optString("clientMessageId", "") }
             .orEmpty()
 
@@ -1936,8 +2005,9 @@ object AntigravityProto {
         var additions = 0
         var deletions = 0
         val artifactUris = ArrayList<String>()
+        val userMedia = ArrayList<UserMediaAttachment>()
 
-        s.optJSONObject("userInput")?.let { ui ->
+        (s.optJSONObject("userInput") ?: s.optJSONObject("user_input"))?.let { ui ->
             val items = ui.optJSONArray("items")
             val sb = StringBuilder()
             if (items != null) {
@@ -1946,8 +2016,61 @@ object AntigravityProto {
                 }
             }
             userText = sb.toString()
-                .ifBlank { ui.optString("userResponse", "") }
+                .ifBlank { ui.optString("userResponse", "").ifBlank { ui.optString("user_response", "") } }
                 .ifBlank { ui.optString("query", "") }
+            if (clientMsgId.isBlank()) {
+                clientMsgId = ui.optString("clientMessageId", "").ifBlank { ui.optString("client_message_id", "") }
+            }
+            val mediaArr = ui.optJSONArray("media")
+            if (mediaArr != null) {
+                for (i in 0 until mediaArr.length()) {
+                    val m = mediaArr.optJSONObject(i) ?: continue
+                    val mime = m.optString("mimeType", "").ifBlank { m.optString("mime_type", "") }
+                    val inlineB64 = m.optString("inlineData", "")
+                        .ifBlank { m.optString("inline_data", "") }
+                        .ifBlank { m.optString("data", "") }
+                    val thumbB64 = m.optString("thumbnail", "")
+                    val desc = m.optString("description", "")
+                    val uri = m.optString("uri", "")
+                    val disp = m.optString("displayName", "").ifBlank { m.optString("display_name", "") }
+                    val srcUri = m.optString("sourceUri", "").ifBlank { m.optString("source_uri", "") }
+                    if (inlineB64.isNotBlank() || thumbB64.isNotBlank() || uri.isNotBlank() ||
+                        srcUri.isNotBlank() || disp.isNotBlank() || desc.isNotBlank()
+                    ) {
+                        userMedia.add(
+                            UserMediaAttachment(
+                                mimeType = mime.ifBlank { "image/jpeg" },
+                                displayName = disp,
+                                description = desc,
+                                uri = uri,
+                                inlineBase64 = inlineB64,
+                                thumbnailBase64 = thumbB64,
+                                sourceUri = srcUri
+                            )
+                        )
+                    }
+                }
+            }
+            val imgsArr = ui.optJSONArray("images")
+            if (imgsArr != null) {
+                for (i in 0 until imgsArr.length()) {
+                    val img = imgsArr.optJSONObject(i) ?: continue
+                    val b64 = img.optString("base64Data", "").ifBlank { img.optString("base64_data", "") }
+                    val mime = img.optString("mimeType", "").ifBlank { img.optString("mime_type", "") }
+                    val caption = img.optString("caption", "")
+                    val uri = img.optString("uri", "")
+                    if (b64.isNotBlank() || uri.isNotBlank() || caption.isNotBlank()) {
+                        userMedia.add(
+                            UserMediaAttachment(
+                                mimeType = mime.ifBlank { "image/png" },
+                                description = caption,
+                                uri = uri,
+                                inlineBase64 = b64
+                            )
+                        )
+                    }
+                }
+            }
         }
 
         s.optJSONObject("plannerResponse")?.let { pr ->
@@ -2099,7 +2222,8 @@ object AntigravityProto {
             sourceTrajectoryId = subTrajId,
             sourceStepIndex = subStepIdx,
             clientMessageId = clientMsgId,
-            artifactUris = artifactUris.distinct()
+            artifactUris = artifactUris.distinct(),
+            userMedia = userMedia.distinctBy { it.identityKey }
         )
     }
 
