@@ -2,4 +2,6 @@
 <paths>
     <cache-path name="shared_artifacts" path="shared_artifacts/" />
     <files-path name="files_artifacts" path="artifacts/" />
+    <external-files-path name="external_downloads" path="Download/" />
+    <files-path name="internal_downloads" path="PocketAntigravity/" />
 </paths>

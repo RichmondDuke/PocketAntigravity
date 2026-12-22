@@ -22,7 +22,7 @@ enum class AppLanguage(val code: String) {
 
 data class AppSettings(
     val language: AppLanguage = AppLanguage.SYSTEM,
-    val preferWebRtcP2p: Boolean = true,
+    val preferWebRtcP2p: Boolean = false,
     val autoRefreshOnResume: Boolean = true,
     val keepAliveServiceEnabled: Boolean = true,
     val approvalAlertsEnabled: Boolean = true,
@@ -352,11 +352,19 @@ interface AppStrings {
     val viewRendered: String
     val viewSource: String
     val downloadToPhone: String
+    val saveToPhone: String
     val saveAsLabel: String
     val openExternal: String
     val loadingArtifactContent: String
     val retryRead: String
     val binaryArtifactNotice: String
+    val deferredBinaryNotice: String
+    val serverLimit20MbNotice: String
+    val downloadingLabel: String
+    val chunkedDownloadBtn: String
+    val askAgentSplitBtn: String
+    val probeTerminalBtn: String
+    val probingTerminalLabel: String
     val qrNeedCameraPerm: String
     val qrGrantCameraPerm: String
     val qrTorchCd: String
@@ -623,7 +631,7 @@ object ZhCnStrings : AppStrings {
     override val settingsAiCreditsDesc = "超出常规 5 小时/周配额池时回退消耗 Credits"
     override val settingsConnectionSection = "连接与后台保活"
     override val settingsPreferP2p = "优先启用 WebRTC P2P 直连"
-    override val settingsPreferP2pDesc = "若移动网络 NAT 受限导致握手慢，可关闭改用纯 HTTP/2 中继"
+    override val settingsPreferP2pDesc = "默认关闭（推荐走 HTTP/2 稳定中继）；仅无 VPN 的直连局域网建议开启 P2P"
     override val settingsAutoResumeRefresh = "切回前台自动同步状态"
     override val settingsAutoResumeRefreshDesc = "从后台返回 App 时自动重连断线隧道并同步最新对话步骤"
     override val settingsKeepAliveService = "启用后台保活前台服务"
@@ -827,11 +835,19 @@ object ZhCnStrings : AppStrings {
     override val viewRendered = "渲染视图"
     override val viewSource = "源码"
     override val downloadToPhone = "下载到手机"
+    override val saveToPhone = "保存到手机"
     override val saveAsLabel = "另存为..."
     override val openExternal = "外部打开"
     override val loadingArtifactContent = "正在从桌面端读取产物内容..."
     override val retryRead = "重试读取"
-    override val binaryArtifactNotice = "当前文件类型不支持内联文本渲染，请点击下方「下载到手机」或「外部打开」。"
+    override val binaryArtifactNotice = "当前文件类型不支持内联文本渲染，请点击下方「保存到手机」或「外部打开」。"
+    override val deferredBinaryNotice = "此文件不支持内联预览或超过 5MB，尚未传输内容数据。点击下方「下载到手机」开始传输并查看实时进度。"
+    override val serverLimit20MbNotice = "该文件超过桌面端 ReadFile 20MB 硬限制，将尝试通过桌面终端 4MB 分片 + SHA-256 校验流式下载（若网关拦截终端 RPC，可改用「让桌面 Agent 切片」）。"
+    override val downloadingLabel = "正在下载"
+    override val chunkedDownloadBtn = "分片下载 (>20MB)"
+    override val askAgentSplitBtn = "让桌面 Agent 切片"
+    override val probeTerminalBtn = "探测终端通道"
+    override val probingTerminalLabel = "探测中..."
     override val qrNeedCameraPerm = "需要相机权限以扫描桌面配对二维码"
     override val qrGrantCameraPerm = "授予相机权限"
     override val qrTorchCd = "手电筒"
@@ -977,7 +993,7 @@ object EnStrings : AppStrings {
     override val settingsAiCreditsDesc = "Fall back to AI Credits when standard 5h / weekly pool is exhausted"
     override val settingsConnectionSection = "Connection & Background Keep-Alive"
     override val settingsPreferP2p = "Prefer WebRTC P2P Direct"
-    override val settingsPreferP2pDesc = "Disable on restrictive mobile NATs to route strictly over HTTP/2 Relay"
+    override val settingsPreferP2pDesc = "Off by default (uses reliable HTTP/2 Relay); enable only on direct LAN without VPN"
     override val settingsAutoResumeRefresh = "Auto-Refresh on Foreground Resume"
     override val settingsAutoResumeRefreshDesc = "Verify tunnel health and sync latest steps when returning to app"
     override val settingsKeepAliveService = "Background Keep-Alive Service"
@@ -1181,11 +1197,19 @@ object EnStrings : AppStrings {
     override val viewRendered = "Rendered"
     override val viewSource = "Source"
     override val downloadToPhone = "Download to Device"
+    override val saveToPhone = "Save to Device"
     override val saveAsLabel = "Save As..."
     override val openExternal = "Open External"
     override val loadingArtifactContent = "Loading artifact from desktop..."
     override val retryRead = "Retry"
-    override val binaryArtifactNotice = "Inline preview unavailable for this file type. Use Download or Open External below."
+    override val binaryArtifactNotice = "Inline preview unavailable for this file type. Use Save to Device or Open External below."
+    override val deferredBinaryNotice = "Preview skipped for this file type or size (>5MB). No data transferred yet. Tap Download below to start with live progress."
+    override val serverLimit20MbNotice = "This file exceeds the desktop ReadFile 20MB hard limit. Tap Chunked Download to stage 4MB parts via desktop terminal with SHA-256 verification (or Ask Agent to Split if gateway blocks terminal RPCs)."
+    override val downloadingLabel = "Downloading"
+    override val chunkedDownloadBtn = "Chunked Download (>20MB)"
+    override val askAgentSplitBtn = "Ask Agent to Split"
+    override val probeTerminalBtn = "Probe Terminal"
+    override val probingTerminalLabel = "Probing..."
     override val qrNeedCameraPerm = "Camera permission is required to scan pairing QR codes"
     override val qrGrantCameraPerm = "Grant Camera Permission"
     override val qrTorchCd = "Flashlight"

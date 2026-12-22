@@ -1159,6 +1159,26 @@ data class RemoteFilePayload(
     override fun hashCode(): Int = 31 * uri.hashCode() + rawBytes.contentHashCode()
 }
 
+data class ActiveDownloadState(
+    val uri: String,
+    val fileName: String,
+    val receivedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progress: Float? = null,
+    val stageLabel: String = ""
+)
+
+data class TerminalInfo(
+    val terminalId: String,
+    val pid: Long = 0L,
+    val title: String = "",
+    val conversationId: String = "",
+    val projectId: String = "",
+    val cwd: String = "",
+    val splitGroupId: String = "",
+    val workspaceUri: String = ""
+)
+
 data class ArtifactPreviewState(
     val uri: String,
     val title: String,
@@ -1170,8 +1190,21 @@ data class ArtifactPreviewState(
     val rawBytes: ByteArray? = null,
     val isImage: Boolean = false,
     val isMarkdown: Boolean = false,
-    val truncated: Boolean = false
+    val truncated: Boolean = false,
+    val isCheckingMeta: Boolean = false,
+    val deferredBinaryDownload: Boolean = false,
+    val exceedsServerLimit: Boolean = false,
+    val terminalGatewayBlocked: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadedBytes: Long = 0L,
+    val downloadProgress: Float? = null,
+    val downloadStageLabel: String = "",
+    val savedLocalUri: String = "",
+    val savedLocalPath: String = "",
+    val savedLocalFileName: String = ""
 ) {
+    val hasLocalFile: Boolean get() = savedLocalUri.isNotBlank()
+
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is ArtifactPreviewState) return false
@@ -1185,11 +1218,36 @@ data class ArtifactPreviewState(
             isImage == other.isImage &&
             isMarkdown == other.isMarkdown &&
             truncated == other.truncated &&
+            isCheckingMeta == other.isCheckingMeta &&
+            deferredBinaryDownload == other.deferredBinaryDownload &&
+            exceedsServerLimit == other.exceedsServerLimit &&
+            terminalGatewayBlocked == other.terminalGatewayBlocked &&
+            isDownloading == other.isDownloading &&
+            downloadedBytes == other.downloadedBytes &&
+            downloadProgress == other.downloadProgress &&
+            downloadStageLabel == other.downloadStageLabel &&
+            savedLocalUri == other.savedLocalUri &&
+            savedLocalPath == other.savedLocalPath &&
+            savedLocalFileName == other.savedLocalFileName &&
             (rawBytes == null && other.rawBytes == null ||
                 rawBytes != null && other.rawBytes != null && rawBytes.contentEquals(other.rawBytes))
     }
 
-    override fun hashCode(): Int = 31 * uri.hashCode() + (rawBytes?.contentHashCode() ?: 0)
+    override fun hashCode(): Int {
+        var result = 31 * uri.hashCode() + (rawBytes?.contentHashCode() ?: 0)
+        result = 31 * result + isLoading.hashCode()
+        result = 31 * result + isDownloading.hashCode()
+        result = 31 * result + downloadedBytes.hashCode()
+        result = 31 * result + (downloadProgress?.hashCode() ?: 0)
+        result = 31 * result + deferredBinaryDownload.hashCode()
+        result = 31 * result + exceedsServerLimit.hashCode()
+        result = 31 * result + terminalGatewayBlocked.hashCode()
+        result = 31 * result + downloadStageLabel.hashCode()
+        result = 31 * result + savedLocalUri.hashCode()
+        result = 31 * result + savedLocalPath.hashCode()
+        result = 31 * result + savedLocalFileName.hashCode()
+        return result
+    }
 }
 
 data class QuotaBucketItem(

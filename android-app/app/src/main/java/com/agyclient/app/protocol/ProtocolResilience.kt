@@ -127,6 +127,10 @@ class HostCapabilityRegistry {
         profile(hostKey).unsupportedMethods.add(method)
     }
 
+    fun clearMethodUnsupported(hostKey: String, method: String) {
+        profile(hostKey).unsupportedMethods.remove(method)
+    }
+
     fun isWoken(hostKey: String, cascadeId: String): Boolean =
         "${hostKey.ifBlank { "default" }}|$cascadeId" in wokenCascadeKeys
 
@@ -199,11 +203,11 @@ class AdaptiveNetworkGuard(
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     enum class NetworkTier(val initialWindowSteps: Int, val historyPageSteps: Int) {
-        EXCELLENT(50, 50),
-        NORMAL(40, 30),
-        CELLULAR(30, 20),
-        WEAK(15, 10),
-        VERY_WEAK(8, 5)
+        EXCELLENT(80, 100),
+        NORMAL(80, 100),
+        CELLULAR(50, 60),
+        WEAK(25, 30),
+        VERY_WEAK(12, 15)
     }
 
     @Volatile

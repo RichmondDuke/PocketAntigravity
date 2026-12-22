@@ -1107,7 +1107,7 @@ class ProtocolAndCryptoTest {
         val defaults = AppSettings()
         assertEquals(AppLanguage.SYSTEM, defaults.language)
         assertTrue(defaults.defaultCollapseProcess)
-        assertTrue(defaults.preferWebRtcP2p)
+        assertFalse(defaults.preferWebRtcP2p)
         assertTrue(defaults.autoRefreshOnResume)
         assertTrue(defaults.keepAliveServiceEnabled)
         assertTrue(defaults.approvalAlertsEnabled)
@@ -1280,6 +1280,61 @@ class ProtocolAndCryptoTest {
         assertEquals("proto_shot.jpg", decodedProto.userMedia[0].resolvedTitle)
         assertEquals("file:///tmp/proto_shot.jpg", decodedProto.userMedia[0].remoteUri)
         assertEquals("proto_legacy.png", decodedProto.userMedia[1].resolvedTitle)
+    }
+
+    @Test
+    fun `ipv4 only dns filter, requestAgentStatePageUpdate payload, and enlarged network tiers work accurately`() {
+        val v4Addr = java.net.InetAddress.getByName("142.251.40.110")
+        val v6Addr = java.net.InetAddress.getByName("2404:6800:4008:c07::8b")
+        val filtered = BoqApiClient.Ipv4OnlyDns.filterIpv4Only(listOf(v6Addr, v4Addr))
+        assertEquals(listOf(v4Addr), filtered)
+        assertTrue(BoqApiClient.Ipv4OnlyDns.filterIpv4Only(listOf(v6Addr)).isEmpty())
+
+        val pageReqJson = AntigravityProto.encodeRequestAgentStatePageUpdateJson(
+            conversationId = "cid-42",
+            subscriberId = "agy-sub-1",
+            startIndex = 20,
+            endIndexExclusive = 120
+        )
+        val obj = JSONObject(pageReqJson)
+        assertEquals("cid-42", obj.getString("conversationId"))
+        assertEquals("agy-sub-1", obj.getString("subscriberId"))
+        assertEquals(20, obj.getJSONObject("stepPageBounds").getInt("startIndex"))
+        assertEquals(120, obj.getJSONObject("stepPageBounds").getInt("endIndexExclusive"))
+        assertEquals(0, obj.getJSONObject("generatorMetadatasPageBounds").getInt("endIndexExclusive"))
+        assertEquals(0, obj.getJSONObject("executorMetadatasPageBounds").getInt("endIndexExclusive"))
+
+        val guard = com.agyclient.app.protocol.AdaptiveNetworkGuard()
+        assertEquals(80, guard.recommendedInitialWindow())
+        assertEquals(100, guard.recommendedHistoryPageSize())
+    }
+
+    @Test
+    fun `artifact downloader numbered rename handles extensions, dotfiles, and existing duplicates`() {
+        val dl = com.agyclient.app.diag.ArtifactDownloader
+        assertEquals("report (1).md", dl.buildNumberedFileName("report.md", 1))
+        assertEquals("report (3).md", dl.buildNumberedFileName("report.md", 3))
+        assertEquals("Makefile (1)", dl.buildNumberedFileName("Makefile", 1))
+        assertEquals(".gitignore (1)", dl.buildNumberedFileName(".gitignore", 1))
+        assertEquals("trail. (2)", dl.buildNumberedFileName("trail.", 2))
+        assertEquals("app-release.apk", dl.buildNumberedFileName("app-release.apk", 0))
+
+        val occupied = setOf("report.md", "report (1).md", "report (2).md")
+        assertEquals("report (3).md", dl.pickUniqueFileName("report.md") { it in occupied })
+        assertEquals("fresh.png", dl.pickUniqueFileName("fresh.png") { it in occupied })
+
+        // Preview auto-load policy: <= 5MB images/text/md auto-load; videos/APKs/large files defer
+        assertTrue(dl.isPreviewableFileName("shot.png"))
+        assertTrue(dl.isPreviewableFileName("notes.md"))
+        assertTrue(dl.isPreviewableFileName("MainViewModel.kt"))
+        assertFalse(dl.isPreviewableFileName("app-release.apk"))
+        assertFalse(dl.isPreviewableFileName("demo.mp4"))
+        assertFalse(dl.isPreviewableFileName("archive.zip"))
+        assertTrue(dl.shouldAutoLoadPreview("notes.md", 128 * 1024L))
+        assertTrue(dl.shouldAutoLoadPreview("photo.jpg", dl.PREVIEW_AUTO_LOAD_MAX_BYTES))
+        assertFalse(dl.shouldAutoLoadPreview("photo.jpg", dl.PREVIEW_AUTO_LOAD_MAX_BYTES + 1L))
+        assertFalse(dl.shouldAutoLoadPreview("app-release.apk", 1024L))
+        assertFalse(dl.shouldAutoLoadPreview("demo.mp4", 2 * 1024L * 1024L))
     }
 
     private fun p1363ToDer(sig: ByteArray): ByteArray {

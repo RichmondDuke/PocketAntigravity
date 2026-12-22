@@ -14,6 +14,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.agyclient.app.auth.GoogleAuthManager
 import com.agyclient.app.crypto.MeshKeyManager
+import com.agyclient.app.data.ActiveDownloadState
 import com.agyclient.app.data.ApprovalRiskLevel
 import com.agyclient.app.data.ArtifactItem
 import com.agyclient.app.data.ArtifactPreviewState
@@ -48,11 +49,13 @@ import com.agyclient.app.data.WorkspaceFileItem
 import com.agyclient.app.diag.ArtifactDownloader
 import com.agyclient.app.diag.ConnectionLogEntry
 import com.agyclient.app.diag.ConnectionLogStore
+import com.agyclient.app.diag.TerminalChunkTransfer
 import com.agyclient.app.i18n.AppI18n
 import com.agyclient.app.i18n.AppLanguage
 import com.agyclient.app.i18n.AppSettings
 import com.agyclient.app.proto.AntigravityProto
 import com.agyclient.app.protocol.ApprovalRiskClassifier
+import com.agyclient.app.protocol.HostCapabilityRegistry
 import com.agyclient.app.protocol.RelayInstanceMatcher
 import com.agyclient.app.remote.AntigravityRpcClient
 import com.agyclient.app.remote.BoqApiClient
@@ -61,10 +64,14 @@ import com.agyclient.app.remote.MeshWebRtcClient
 import com.agyclient.app.service.AgyActionBridge
 import com.agyclient.app.service.AgyKeepAliveService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +84,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -112,6 +122,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearConnectionLogs() {
         ConnectionLogStore.clear()
+    }
+
+    private val _isProbingTerminal = MutableStateFlow(false)
+    val isProbingTerminal: StateFlow<Boolean> = _isProbingTerminal.asStateFlow()
+
+    fun probeTerminalGateway(onResult: (AntigravityRpcClient.TerminalProbeResult) -> Unit) {
+        if (_isProbingTerminal.value) return
+        val uuid = _activeInstanceUuid.value
+        if (uuid.isNullOrBlank()) {
+            onResult(
+                AntigravityRpcClient.TerminalProbeResult(
+                    ok = false,
+                    stage = "Precheck",
+                    elapsedMs = 0L,
+                    detail = bi("桌面实例未连接，请先进入工作区连接主机", "Desktop instance not connected")
+                )
+            )
+            return
+        }
+        val cid = _activeCascadeId.value.orEmpty()
+        val ws = _workspaces.value.firstOrNull().orEmpty()
+        viewModelScope.launch {
+            _isProbingTerminal.value = true
+            try {
+                val res = rpcClient.probeTerminalChannel(
+                    instanceUuid = uuid,
+                    conversationId = cid,
+                    workspaceUri = ws
+                )
+                onResult(res)
+            } finally {
+                _isProbingTerminal.value = false
+            }
+        }
     }
 
     fun getConnectionSummaryHeader(): String {
@@ -294,8 +338,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _artifactStatusMessage = MutableStateFlow<String?>(null)
     val artifactStatusMessage: StateFlow<String?> = _artifactStatusMessage.asStateFlow()
 
+    data class DownloadConflictPrompt(
+        val fileName: String,
+        val suggestedRename: String,
+        val mimeType: String,
+        val bytes: ByteArray? = null,
+        val stagedFile: File? = null,
+        val previewUri: String = "",
+        val onResult: (Result<ArtifactDownloader.SaveDownloadResult>) -> Unit
+    )
+
     private val _artifactPreview = MutableStateFlow<ArtifactPreviewState?>(null)
     val artifactPreview: StateFlow<ArtifactPreviewState?> = _artifactPreview.asStateFlow()
+
+    private val _downloadConflict = MutableStateFlow<DownloadConflictPrompt?>(null)
+    val downloadConflict: StateFlow<DownloadConflictPrompt?> = _downloadConflict.asStateFlow()
+
+    private val _activeDownload = MutableStateFlow<ActiveDownloadState?>(null)
+    val activeDownload: StateFlow<ActiveDownloadState?> = _activeDownload.asStateFlow()
 
     private val _usageSnapshot = MutableStateFlow(UsageSnapshot())
     val usageSnapshot: StateFlow<UsageSnapshot> = _usageSnapshot.asStateFlow()
@@ -311,6 +371,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var promptEnsureJob: Job? = null
     private var artifactsJob: Job? = null
     private var previewJob: Job? = null
+    private var downloadJob: Job? = null
     private var mediaHydrationJob: Job? = null
     private var usageJob: Job? = null
     private var fileSearchJob: Job? = null
@@ -333,6 +394,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val resumeRefreshMutex = Mutex()
     private val sendRecoveryMutex = Mutex()
     private val cachedTrajectoriesByInstance = ConcurrentHashMap<String, List<CascadeSummary>>()
+    private val firstChatSnapshotReady = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    private val streamStepBatches = MutableSharedFlow<Pair<String, List<CascadeStepItem>>>(extraBufferCapacity = 32)
+    @Volatile private var activeStreamHealthyForPaging: Boolean = false
+    @Volatile private var activeStreamCascadeId: String = ""
 
     init {
         AppI18n.setLanguage(_appSettings.value.language, ctx)
@@ -404,31 +469,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
 
-            val meshHealthy = rpcClient.isMeshHealthy(uuid)
+            val isNetworkEvent = reason == "networkRestored"
+            val meshHealthy = if (rpcClient.preferWebRtcP2p) rpcClient.isMeshHealthy(uuid) else false
             ConnectionLogStore.info(
                 "VM",
                 "Recovery ($reason): uuid=${uuid.take(12)} cid=${cid?.take(8) ?: "-"} " +
-                    "pausedMs=$pausedDurationMs meshHealthy=$meshHealthy"
+                    "pausedMs=$pausedDurationMs meshHealthy=$meshHealthy p2p=${rpcClient.preferWebRtcP2p}"
             )
 
-            if (!meshHealthy) {
-                if (pausedDurationMs >= 2_500L) {
-                    rpcClient.evictStaleConnections()
-                }
-                rpcClient.startMeshUpgrade(uuid, force = true)
-            } else if (pausedDurationMs >= 5_000L) {
+            if (isNetworkEvent || pausedDurationMs >= 20_000L) {
                 rpcClient.evictStaleConnections()
-                viewModelScope.launch {
-                    val alive = rpcClient.probeMeshHealth(uuid, timeoutMs = 2_500L)
-                    if (!alive && _activeInstanceUuid.value == uuid) {
-                        ConnectionLogStore.warn("VM", "Mesh probe failed on $reason -> restarting P2P handshake")
-                        rpcClient.evictStaleConnections()
-                        rpcClient.startMeshUpgrade(uuid, force = true)
+            }
+
+            if (rpcClient.preferWebRtcP2p) {
+                if (!meshHealthy) {
+                    rpcClient.startMeshUpgrade(uuid, force = true)
+                } else if (pausedDurationMs >= 5_000L) {
+                    viewModelScope.launch {
+                        val alive = rpcClient.probeMeshHealth(uuid, timeoutMs = 2_500L)
+                        if (!alive && _activeInstanceUuid.value == uuid) {
+                            ConnectionLogStore.warn("VM", "Mesh probe failed on $reason -> restarting P2P handshake")
+                            rpcClient.evictStaleConnections()
+                            rpcClient.startMeshUpgrade(uuid, force = true)
+                        }
                     }
                 }
             }
 
-            if (pausedDurationMs >= 15_000L) {
+            val needFullRecovery = isNetworkEvent || pausedDurationMs >= 60_000L
+            val needLightRecovery = !needFullRecovery && pausedDurationMs >= 15_000L
+
+            if (needFullRecovery) {
                 viewModelScope.launch {
                     val refreshedInstances = runCatching { rpcClient.listRemoteInstances() }.getOrNull()
                     if (refreshedInstances != null && refreshedInstances.isNotEmpty() && _activeInstanceUuid.value == uuid) {
@@ -446,38 +517,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             if (!cid.isNullOrBlank()) {
-                if (forceDeltaSync) {
-                    viewModelScope.launch {
-                        val highest = _steps.value.maxOfOrNull { it.index } ?: -1
-                        val win = rpcClient.networkGuard.recommendedInitialWindow()
-                        val fetchStart = if (highest >= 3) highest - 3 else ((_totalServerSteps.value - win).coerceAtLeast(0))
-                        val delta = runCatching {
-                            rpcClient.fetchBoundedStepsPage(
+                when {
+                    needFullRecovery && forceDeltaSync -> {
+                        viewModelScope.launch {
+                            val highest = _steps.value.maxOfOrNull { it.index } ?: -1
+                            val win = rpcClient.networkGuard.recommendedInitialWindow()
+                            val fetchStart = if (highest >= 3) highest - 3 else ((_totalServerSteps.value - win).coerceAtLeast(0))
+                            val delta = runCatching {
+                                rpcClient.fetchBoundedStepsPage(
+                                    instanceUuid = uuid,
+                                    cascadeId = cid,
+                                    startIndex = fetchStart,
+                                    endIndexExclusive = fetchStart + 100
+                                )
+                            }.getOrDefault(emptyList())
+                            if (_activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && delta.isNotEmpty()) {
+                                mergeSteps(delta)
+                            }
+                        }
+                        val summary = _trajectories.value.firstOrNull { it.cascadeId == cid }
+                        selectJob = startTrajectoryStream(
+                            instanceUuid = uuid,
+                            cascadeId = cid,
+                            knownStepCount = maxOf(_totalServerSteps.value, summary?.stepCount ?: 0),
+                            lastUserPromptStepIndex = summary?.lastUserInputStepIndex
+                        )
+                    }
+                    needLightRecovery -> {
+                        if (streamJob?.isActive != true) {
+                            val summary = _trajectories.value.firstOrNull { it.cascadeId == cid }
+                            selectJob = startTrajectoryStream(
                                 instanceUuid = uuid,
                                 cascadeId = cid,
-                                startIndex = fetchStart,
-                                endIndexExclusive = fetchStart + 100
+                                knownStepCount = maxOf(_totalServerSteps.value, summary?.stepCount ?: 0),
+                                lastUserPromptStepIndex = summary?.lastUserInputStepIndex
                             )
-                        }.getOrDefault(emptyList())
-                        if (_activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && delta.isNotEmpty()) {
-                            mergeSteps(delta)
+                        } else {
+                            viewModelScope.launch {
+                                val highest = _steps.value.maxOfOrNull { it.index } ?: -1
+                                val fetchStart = if (highest >= 2) highest - 2 else 0
+                                val (delta, alreadyMerged) = fetchHistoryPage(
+                                    instanceUuid = uuid,
+                                    cascadeId = cid,
+                                    startIndex = fetchStart,
+                                    endIndexExclusive = fetchStart + 100
+                                )
+                                if (!alreadyMerged && _activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && delta.isNotEmpty()) {
+                                    mergeSteps(delta)
+                                }
+                            }
                         }
                     }
-                    val summary = _trajectories.value.firstOrNull { it.cascadeId == cid }
-                    selectJob = startTrajectoryStream(
-                        instanceUuid = uuid,
-                        cascadeId = cid,
-                        knownStepCount = maxOf(_totalServerSteps.value, summary?.stepCount ?: 0),
-                        lastUserPromptStepIndex = summary?.lastUserInputStepIndex
-                    )
-                } else if (streamJob?.isActive != true) {
-                    selectJob = startTrajectoryStream(uuid, cid, knownStepCount = _totalServerSteps.value)
+                    else -> {
+                        if (streamJob?.isActive != true) {
+                            val summary = _trajectories.value.firstOrNull { it.cascadeId == cid }
+                            selectJob = startTrajectoryStream(
+                                instanceUuid = uuid,
+                                cascadeId = cid,
+                                knownStepCount = maxOf(_totalServerSteps.value, summary?.stepCount ?: 0),
+                                lastUserPromptStepIndex = summary?.lastUserInputStepIndex
+                            )
+                        }
+                    }
                 }
             }
 
-            refreshConversations()
-            refreshUsageStats()
-            drainOutboxQueue(forceImmediate = true)
+            if (needFullRecovery) {
+                refreshConversations(waitForFullHistory = true)
+                refreshUsageStats()
+                drainOutboxQueue(forceImmediate = true)
+            } else if (needLightRecovery) {
+                refreshConversations(waitForFullHistory = false)
+                drainOutboxQueue(forceImmediate = true)
+            } else {
+                drainOutboxQueue(forceImmediate = false)
+            }
         }
     }
 
@@ -1247,11 +1361,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "net=${ConnectionLogStore.describeActiveNetwork(ctx)}"
         )
         rpcClient.preferWebRtcP2p = _appSettings.value.preferWebRtcP2p
-        rpcClient.startMeshUpgrade(instanceUuid)
+        if (_appSettings.value.preferWebRtcP2p) {
+            rpcClient.startMeshUpgrade(instanceUuid)
+        } else {
+            rpcClient.disconnectMesh()
+            _transportKind.value = TransportKind.HTTP2_RELAY
+        }
         loadWorkspaceMetadataAndInitialChat(instanceUuid, preferredCascadeId = initialCascadeId)
     }
 
     fun closeWorkspace(stopService: Boolean = false) {
+        activeStreamHealthyForPaging = false
+        activeStreamCascadeId = ""
+        firstChatSnapshotReady.values.forEach { it.complete(Unit) }
+        firstChatSnapshotReady.clear()
         metadataJob?.cancel()
         selectJob?.cancel()
         streamJob?.cancel()
@@ -1287,16 +1410,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         preferredCascadeId: String? = null
     ) {
         metadataJob?.cancel()
+        firstChatSnapshotReady[instanceUuid]?.complete(Unit)
+        val chatGate = CompletableDeferred<Unit>()
+        firstChatSnapshotReady[instanceUuid] = chatGate
+
         metadataJob = viewModelScope.launch {
             _isLoadingWorkspace.value = true
             _workspaceError.value = null
-            _transportKind.value = if (meshClient.isMeshReady.value) {
+            _transportKind.value = if (_appSettings.value.preferWebRtcP2p && meshClient.isMeshReady.value) {
                 TransportKind.WEBRTC_MESH
             } else {
                 TransportKind.HTTP2_RELAY
             }
 
+            val cachedList = _trajectories.value.ifEmpty { cachedTrajectoriesByInstance[instanceUuid].orEmpty() }
+            val immediateCid = preferredCascadeId
+                ?: workspacePrefs.getString("last_cascade_$instanceUuid", null)
+                ?: cachedList.firstOrNull { !it.archived }?.cascadeId
+                ?: cachedList.firstOrNull()?.cascadeId
+            if (!immediateCid.isNullOrBlank()) {
+                selectConversation(immediateCid, explicitUserTap = preferredCascadeId != null)
+            } else {
+                chatGate.complete(Unit)
+            }
+
+            suspend fun awaitChatPriorityGate() {
+                if (!chatGate.isCompleted) {
+                    withTimeoutOrNull(1_200L) { chatGate.await() }
+                }
+            }
+
             launch {
+                awaitChatPriorityGate()
                 val fetchedModels = runCatching { rpcClient.getModelConfigs(instanceUuid) }.getOrDefault(emptyList())
                 if (_activeInstanceUuid.value == instanceUuid && fetchedModels.isNotEmpty()) {
                     _models.value = fetchedModels
@@ -1307,6 +1452,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             launch {
+                awaitChatPriorityGate()
                 val fetchedWs = runCatching { rpcClient.getWorkspaceInfos(instanceUuid) }.getOrDefault(emptyList())
                 if (_activeInstanceUuid.value == instanceUuid && fetchedWs.isNotEmpty()) {
                     _workspaces.value = fetchedWs
@@ -1317,6 +1463,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             launch {
+                awaitChatPriorityGate()
                 val fetchedProjects = runCatching { rpcClient.listProjects(instanceUuid) }.getOrDefault(emptyList())
                 if (_activeInstanceUuid.value == instanceUuid && fetchedProjects.isNotEmpty()) {
                     _projects.value = fetchedProjects
@@ -1326,6 +1473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             launch {
+                awaitChatPriorityGate()
                 val acctQuota = runCatching { rpcClient.getUserQuotaSnapshot(instanceUuid) }.getOrNull()
                 if (_activeInstanceUuid.value == instanceUuid && acctQuota != null) {
                     _usageSnapshot.value = _usageSnapshot.value.copy(
@@ -1341,9 +1489,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             try {
                 _isRefreshingConversations.value = true
-                val trajs = rpcClient.getAllCascadeTrajectories(
+                val fastTrajs = rpcClient.getAllCascadeTrajectories(
                     instanceUuid = instanceUuid,
-                    waitForFullHistory = true,
+                    waitForFullHistory = false,
                     onPartialUpdate = { partial ->
                         if (_activeInstanceUuid.value == instanceUuid && partial.isNotEmpty()) {
                             applySummariesSnapshot(partial, instanceUuid)
@@ -1351,34 +1499,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
                 if (_activeInstanceUuid.value != instanceUuid) return@launch
-                applySummariesSnapshot(trajs, instanceUuid)
+                applySummariesSnapshot(fastTrajs, instanceUuid)
                 recomputePendingApprovals(_trajectories.value, instanceUuid)
                 startJetboxSummarySubscription(instanceUuid)
 
-                if ((!userSelectedExplicitly && _activeCascadeId.value == null) || !preferredCascadeId.isNullOrBlank()) {
+                val curCid = _activeCascadeId.value
+                val matchedCur = curCid?.let { cid -> fastTrajs.firstOrNull { it.cascadeId == cid } }
+                if (matchedCur != null) {
+                    _totalServerSteps.value = maxOf(_totalServerSteps.value, matchedCur.stepCount)
+                    if (matchedCur.status != CascadeRunStatus.UNSPECIFIED && _cascadeRunStatus.value == CascadeRunStatus.IDLE) {
+                        _cascadeRunStatus.value = matchedCur.status
+                    }
+                    if (_steps.value.isNotEmpty() && _steps.value.none { it.kind == StepKind.USER_INPUT }) {
+                        scheduleEnsureLoadedBackToLastUserPrompt(instanceUuid, matchedCur.cascadeId)
+                    }
+                } else if (curCid == null || (!userSelectedExplicitly && preferredCascadeId.isNullOrBlank() && !_isLoadingWorkspace.value && _steps.value.isEmpty())) {
                     val savedCid = preferredCascadeId ?: workspacePrefs.getString("last_cascade_$instanceUuid", null)
-                    val initialCid = trajs.firstOrNull { it.cascadeId == savedCid }?.cascadeId
-                        ?: trajs.firstOrNull { !it.archived }?.cascadeId
-                        ?: trajs.firstOrNull()?.cascadeId
+                    val initialCid = fastTrajs.firstOrNull { it.cascadeId == savedCid }?.cascadeId
+                        ?: fastTrajs.firstOrNull { !it.archived }?.cascadeId
+                        ?: fastTrajs.firstOrNull()?.cascadeId
                         ?: preferredCascadeId
 
-                    if (initialCid != null) {
+                    if (initialCid != null && initialCid != curCid) {
                         selectConversation(initialCid, explicitUserTap = false)
-                    } else {
+                    } else if (initialCid == null && curCid == null) {
                         _isLoadingWorkspace.value = false
                         createNewConversation()
+                    }
+                }
+
+                // Backfill full archived conversation search lazily after initial chat & list appear
+                launch {
+                    awaitChatPriorityGate()
+                    val fullTrajs = runCatching {
+                        rpcClient.getAllCascadeTrajectories(
+                            instanceUuid = instanceUuid,
+                            waitForFullHistory = true,
+                            onPartialUpdate = { partial ->
+                                if (_activeInstanceUuid.value == instanceUuid && partial.isNotEmpty()) {
+                                    applySummariesSnapshot(partial, instanceUuid)
+                                }
+                            }
+                        )
+                    }.getOrNull()
+                    if (_activeInstanceUuid.value == instanceUuid && fullTrajs != null) {
+                        applySummariesSnapshot(fullTrajs, instanceUuid)
+                        recomputePendingApprovals(_trajectories.value, instanceUuid)
                     }
                 }
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
                 ConnectionLogStore.error("VM", "loadWorkspaceMetadataAndInitialChat failed", e)
-                _isLoadingWorkspace.value = false
-                _workspaceError.value = e.message ?: bi(
-                    "连接桌面实例失败，请确认登录账号与桌面端一致且桌面端在线",
-                    "Failed to connect to desktop instance; ensure it is online and signed into the same account"
-                )
+                if (_steps.value.isEmpty()) {
+                    _isLoadingWorkspace.value = false
+                    _workspaceError.value = e.message ?: bi(
+                        "连接桌面实例失败，请确认登录账号与桌面端一致且桌面端在线",
+                        "Failed to connect to desktop instance; ensure it is online and signed into the same account"
+                    )
+                }
             } finally {
+                chatGate.complete(Unit)
                 if (_activeInstanceUuid.value == instanceUuid) {
                     _isRefreshingConversations.value = false
                 }
@@ -1455,7 +1636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshConversations() {
+    fun refreshConversations(waitForFullHistory: Boolean = true) {
         val uuid = _activeInstanceUuid.value ?: return
         viewModelScope.launch {
             _isRefreshingConversations.value = true
@@ -1463,7 +1644,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val projDef = async { runCatching { rpcClient.listProjects(uuid) }.getOrDefault(emptyList()) }
                 val list = rpcClient.getAllCascadeTrajectories(
                     instanceUuid = uuid,
-                    waitForFullHistory = true,
+                    waitForFullHistory = waitForFullHistory,
                     onPartialUpdate = { partial ->
                         if (_activeInstanceUuid.value == uuid && partial.isNotEmpty()) {
                             applySummariesSnapshot(partial, uuid)
@@ -1507,6 +1688,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadOlderJob?.cancel()
         promptEnsureJob?.cancel()
         artifactsJob?.cancel()
+        activeStreamHealthyForPaging = false
+        activeStreamCascadeId = cascadeId
         ensuredPromptCascadeKey = null
 
         _activeCascadeId.value = cascadeId
@@ -1687,15 +1870,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val pageSize = rpcClient.networkGuard.recommendedHistoryPageSize()
                 val start = (earliest - pageSize).coerceAtLeast(0)
-                val older = rpcClient.fetchBoundedStepsPage(
+                val (older, alreadyMerged) = fetchHistoryPage(
                     instanceUuid = uuid,
                     cascadeId = cid,
                     startIndex = start,
                     endIndexExclusive = earliest
                 )
-                if (_activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && older.isNotEmpty()) {
+                if (!alreadyMerged && _activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && older.isNotEmpty()) {
                     mergeSteps(older)
-                } else if (start == 0) {
+                } else if (older.isEmpty() && start == 0) {
                     _earliestLoadedStepIndex.value = 0
                 }
             } catch (c: CancellationException) {
@@ -1794,15 +1977,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateOrchestratorOptions(OrchestratorOptions())
     }
 
-    private fun loadSavedAppSettings(): AppSettings = AppSettings(
-        language = AppLanguage.fromCode(workspacePrefs.getString("app_language", AppLanguage.SYSTEM.code)),
-        preferWebRtcP2p = workspacePrefs.getBoolean("prefer_webrtc_p2p", true),
-        autoRefreshOnResume = workspacePrefs.getBoolean("auto_refresh_on_resume", true),
-        keepAliveServiceEnabled = workspacePrefs.getBoolean("keep_alive_service_enabled", true),
-        approvalAlertsEnabled = workspacePrefs.getBoolean("approval_alerts_enabled", true),
-        replyAlertsEnabled = workspacePrefs.getBoolean("reply_alerts_enabled", true),
-        defaultCollapseProcess = workspacePrefs.getBoolean("default_collapse_process", true)
-    )
+    private fun loadSavedAppSettings(): AppSettings {
+        val migratedV2 = workspacePrefs.getBoolean("transport_default_http2_v2", false)
+        if (!migratedV2) {
+            workspacePrefs.edit()
+                .putBoolean("prefer_webrtc_p2p", false)
+                .putBoolean("transport_default_http2_v2", true)
+                .apply()
+        }
+        return AppSettings(
+            language = AppLanguage.fromCode(workspacePrefs.getString("app_language", AppLanguage.SYSTEM.code)),
+            preferWebRtcP2p = workspacePrefs.getBoolean("prefer_webrtc_p2p", false),
+            autoRefreshOnResume = workspacePrefs.getBoolean("auto_refresh_on_resume", true),
+            keepAliveServiceEnabled = workspacePrefs.getBoolean("keep_alive_service_enabled", true),
+            approvalAlertsEnabled = workspacePrefs.getBoolean("approval_alerts_enabled", true),
+            replyAlertsEnabled = workspacePrefs.getBoolean("reply_alerts_enabled", true),
+            defaultCollapseProcess = workspacePrefs.getBoolean("default_collapse_process", true)
+        )
+    }
 
     fun attachLocalUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -2509,31 +2701,113 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             title = displayTitle,
             mimeType = mime,
             isLoading = true,
+            isCheckingMeta = true,
             isImage = ArtifactDownloader.isImageFileName(displayTitle),
             isMarkdown = ArtifactDownloader.isMarkdownFileName(displayTitle)
         )
         previewJob = viewModelScope.launch {
             try {
-                val payload = rpcClient.readRemoteFile(
+                val ws = _workspaces.value.firstOrNull().orEmpty()
+                val meta = rpcClient.statRemoteFileMeta(
                     instanceUuid = instanceUuid,
                     cascadeId = cascadeId,
                     rawPathOrUri = rawPathOrUri,
-                    workspaceUri = _workspaces.value.firstOrNull().orEmpty()
+                    workspaceUri = ws
                 )
-                val resolvedTitle = payload.fileName.ifBlank { displayTitle }
+                val resolvedMetaTitle = meta?.fileName?.ifBlank { displayTitle } ?: displayTitle
+                val resolvedMetaMime = ArtifactDownloader.guessMimeType(resolvedMetaTitle)
+                val knownSize = meta?.sizeBytes ?: 0L
+                val resolvedUri = meta?.uri?.ifBlank { rawPathOrUri } ?: rawPathOrUri
+
+                val existingLocal = withContext(Dispatchers.IO) {
+                    ArtifactDownloader.findExistingOwnedDownload(ctx, resolvedMetaTitle, knownSize)
+                }
+
+                if (knownSize > ArtifactDownloader.SERVER_MAX_READ_FILE_BYTES) {
+                    _artifactPreview.value = ArtifactPreviewState(
+                        uri = resolvedUri,
+                        title = resolvedMetaTitle,
+                        mimeType = resolvedMetaMime,
+                        sizeBytes = knownSize,
+                        isLoading = false,
+                        isCheckingMeta = false,
+                        isImage = ArtifactDownloader.isImageFileName(resolvedMetaTitle),
+                        isMarkdown = ArtifactDownloader.isMarkdownFileName(resolvedMetaTitle),
+                        deferredBinaryDownload = true,
+                        exceedsServerLimit = true,
+                        savedLocalUri = existingLocal?.localUri.orEmpty(),
+                        savedLocalPath = existingLocal?.displayPath.orEmpty(),
+                        savedLocalFileName = existingLocal?.fileName.orEmpty()
+                    )
+                    return@launch
+                }
+
+                val shouldAutoLoad = if (meta != null) {
+                    ArtifactDownloader.shouldAutoLoadPreview(resolvedMetaTitle, knownSize)
+                } else {
+                    ArtifactDownloader.isPreviewableFileName(resolvedMetaTitle)
+                }
+                if (!shouldAutoLoad) {
+                    _artifactPreview.value = ArtifactPreviewState(
+                        uri = resolvedUri,
+                        title = resolvedMetaTitle,
+                        mimeType = resolvedMetaMime,
+                        sizeBytes = knownSize,
+                        isLoading = false,
+                        isCheckingMeta = false,
+                        isImage = ArtifactDownloader.isImageFileName(resolvedMetaTitle),
+                        isMarkdown = ArtifactDownloader.isMarkdownFileName(resolvedMetaTitle),
+                        deferredBinaryDownload = true,
+                        exceedsServerLimit = false,
+                        savedLocalUri = existingLocal?.localUri.orEmpty(),
+                        savedLocalPath = existingLocal?.displayPath.orEmpty(),
+                        savedLocalFileName = existingLocal?.fileName.orEmpty()
+                    )
+                    return@launch
+                }
+
+                _artifactPreview.value = _artifactPreview.value?.copy(
+                    uri = resolvedUri,
+                    title = resolvedMetaTitle,
+                    mimeType = resolvedMetaMime,
+                    sizeBytes = knownSize,
+                    isCheckingMeta = false,
+                    isLoading = true,
+                    downloadedBytes = 0L,
+                    downloadProgress = if (knownSize > 0L) 0f else null
+                )
+
+                val payload = rpcClient.readRemoteFile(
+                    instanceUuid = instanceUuid,
+                    cascadeId = cascadeId,
+                    rawPathOrUri = resolvedUri,
+                    workspaceUri = ws,
+                    expectedSizeBytes = knownSize
+                ) { received, total ->
+                    val frac = if (total > 0L) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                    _artifactPreview.value = _artifactPreview.value?.copy(
+                        downloadedBytes = received,
+                        sizeBytes = if (total > 0L && knownSize <= 0L) total else _artifactPreview.value?.sizeBytes ?: knownSize,
+                        downloadProgress = frac
+                    )
+                }
+                val resolvedTitle = payload.fileName.ifBlank { resolvedMetaTitle }
                 val resolvedMime = ArtifactDownloader.guessMimeType(resolvedTitle)
                 val isImg = ArtifactDownloader.isImageFileName(resolvedTitle) || isImageMagicBytes(payload.rawBytes)
                 _artifactPreview.value = ArtifactPreviewState(
                     uri = payload.uri,
                     title = resolvedTitle,
                     mimeType = resolvedMime,
-                    sizeBytes = payload.sizeBytes,
+                    sizeBytes = maxOf(knownSize, payload.sizeBytes),
                     isLoading = false,
+                    isCheckingMeta = false,
                     textContent = if (!isImg) (payload.textContent ?: fallbackText) else null,
                     rawBytes = payload.rawBytes,
                     isImage = isImg,
                     isMarkdown = !isImg && ArtifactDownloader.isMarkdownFileName(resolvedTitle),
-                    truncated = payload.truncated
+                    truncated = payload.truncated,
+                    downloadProgress = 1f,
+                    downloadedBytes = payload.rawBytes.size.toLong()
                 )
             } catch (c: CancellationException) {
                 throw c
@@ -2546,6 +2820,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         mimeType = mime,
                         sizeBytes = bytes.size.toLong(),
                         isLoading = false,
+                        isCheckingMeta = false,
                         textContent = fallbackText,
                         rawBytes = bytes,
                         isImage = false,
@@ -2554,11 +2829,320 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     _artifactPreview.value = _artifactPreview.value?.copy(
                         isLoading = false,
+                        isCheckingMeta = false,
                         error = bi("读取远程文件失败: ${e.message ?: "未知错误"}", "Failed to read remote file: ${e.message ?: "Unknown error"}")
                     )
                 }
             }
         }
+    }
+
+    fun startDeferredPreviewDownload(onResult: (Result<ArtifactDownloader.SaveDownloadResult>) -> Unit) {
+        val state = _artifactPreview.value ?: return
+        if (state.isDownloading) return
+        val uuid = _activeInstanceUuid.value ?: run {
+            onResult(Result.failure(IllegalStateException(bi("桌面实例未连接", "Desktop instance not connected"))))
+            return
+        }
+        val cid = _activeCascadeId.value.orEmpty()
+        val ws = _workspaces.value.firstOrNull().orEmpty()
+        downloadJob?.cancel()
+        if (state.exceedsServerLimit || state.sizeBytes > ArtifactDownloader.SERVER_MAX_READ_FILE_BYTES) {
+            downloadJob = viewModelScope.launch {
+                _artifactPreview.value = _artifactPreview.value?.copy(
+                    isDownloading = true,
+                    error = null,
+                    downloadedBytes = 0L,
+                    downloadProgress = null,
+                    downloadStageLabel = bi("正在创建桌面终端...", "Creating desktop terminal...")
+                )
+                try {
+                    val staged = downloadLargeFileViaTerminal(
+                        instanceUuid = uuid,
+                        cascadeId = cid,
+                        workspaceUri = ws,
+                        rawPathOrUri = state.uri,
+                        displayTitle = state.title,
+                        expectedSizeBytes = state.sizeBytes
+                    ) { stage, written, total, frac ->
+                        _artifactPreview.value = _artifactPreview.value?.copy(
+                            isDownloading = true,
+                            downloadedBytes = written,
+                            sizeBytes = if (total > 0L) total else _artifactPreview.value?.sizeBytes ?: state.sizeBytes,
+                            downloadProgress = frac,
+                            downloadStageLabel = stage
+                        )
+                    }
+                    _artifactPreview.value = _artifactPreview.value?.copy(
+                        isDownloading = false,
+                        downloadProgress = 1f,
+                        downloadStageLabel = "",
+                        downloadedBytes = staged.totalBytes
+                    )
+                    saveOrPromptFileConflict(
+                        fileName = state.title,
+                        stagedFile = staged.file,
+                        mimeType = state.mimeType,
+                        previewUri = state.uri,
+                        onResult = onResult
+                    )
+                } catch (c: CancellationException) {
+                    _artifactPreview.value = _artifactPreview.value?.copy(
+                        isDownloading = false,
+                        downloadProgress = null,
+                        downloadStageLabel = ""
+                    )
+                    throw c
+                } catch (t: Throwable) {
+                    val blocked = AntigravityRpcClient.isTerminalGatewayBlockedError(t)
+                    val msg = if (blocked) {
+                        bi(
+                            "网关拦截或不支持终端 RPC (${t.message})。可点击「让桌面 Agent 切片」作为替代方案。",
+                            "Gateway blocked or unsupported terminal RPC (${t.message}). Tap 'Ask Agent to Split' as fallback."
+                        )
+                    } else {
+                        bi("分片下载失败: ${t.message ?: "未知错误"}", "Chunked download failed: ${t.message ?: "Unknown error"}")
+                    }
+                    _artifactPreview.value = _artifactPreview.value?.copy(
+                        isDownloading = false,
+                        downloadProgress = null,
+                        downloadStageLabel = "",
+                        terminalGatewayBlocked = blocked,
+                        error = msg
+                    )
+                    onResult(Result.failure(t))
+                }
+            }
+            return
+        }
+        downloadJob = viewModelScope.launch {
+            _artifactPreview.value = _artifactPreview.value?.copy(
+                isDownloading = true,
+                error = null,
+                downloadedBytes = 0L,
+                downloadProgress = if (state.sizeBytes > 0L) 0f else null
+            )
+            try {
+                val payload = rpcClient.readRemoteFile(
+                    instanceUuid = uuid,
+                    cascadeId = cid,
+                    rawPathOrUri = state.uri,
+                    workspaceUri = ws,
+                    expectedSizeBytes = state.sizeBytes
+                ) { received, total ->
+                    val frac = if (total > 0L) (received.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                    _artifactPreview.value = _artifactPreview.value?.copy(
+                        isDownloading = true,
+                        downloadedBytes = received,
+                        downloadProgress = frac
+                    )
+                }
+                val resolvedTitle = payload.fileName.ifBlank { state.title }
+                val resolvedMime = ArtifactDownloader.guessMimeType(resolvedTitle)
+                val isImg = ArtifactDownloader.isImageFileName(resolvedTitle) || isImageMagicBytes(payload.rawBytes)
+                _artifactPreview.value = ArtifactPreviewState(
+                    uri = payload.uri,
+                    title = resolvedTitle,
+                    mimeType = resolvedMime,
+                    sizeBytes = maxOf(state.sizeBytes, payload.sizeBytes),
+                    isLoading = false,
+                    textContent = if (!isImg) payload.textContent else null,
+                    rawBytes = payload.rawBytes,
+                    isImage = isImg,
+                    isMarkdown = !isImg && ArtifactDownloader.isMarkdownFileName(resolvedTitle),
+                    truncated = payload.truncated,
+                    deferredBinaryDownload = false,
+                    isDownloading = false,
+                    downloadedBytes = payload.rawBytes.size.toLong(),
+                    downloadProgress = 1f
+                )
+                saveOrPromptDownloadConflict(
+                    fileName = resolvedTitle,
+                    bytes = payload.rawBytes,
+                    mimeType = resolvedMime,
+                    onResult = onResult
+                )
+            } catch (c: CancellationException) {
+                _artifactPreview.value = _artifactPreview.value?.copy(
+                    isDownloading = false,
+                    downloadProgress = null
+                )
+                throw c
+            } catch (t: Throwable) {
+                _artifactPreview.value = _artifactPreview.value?.copy(
+                    isDownloading = false,
+                    downloadProgress = null,
+                    error = bi("下载失败: ${t.message ?: "未知错误"}", "Download failed: ${t.message ?: "Unknown error"}")
+                )
+                onResult(Result.failure(t))
+            }
+        }
+    }
+
+    fun sendAgentSplitFallbackPrompt() {
+        val state = _artifactPreview.value ?: return
+        val shellKind = if (state.uri.removePrefix("file:///").let { it.length >= 2 && it[1] == ':' }) {
+            TerminalChunkTransfer.ShellKind.POWERSHELL
+        } else {
+            TerminalChunkTransfer.ShellKind.POSIX
+        }
+        val sourcePath = TerminalChunkTransfer.toShellFilePath(state.uri, shellKind)
+        val token = UUID.randomUUID().toString().replace("-", "").take(10)
+        val tempDir = TerminalChunkTransfer.buildTempDirPath(sourcePath, _workspaces.value.firstOrNull().orEmpty(), shellKind, token)
+        val prompt = TerminalChunkTransfer.buildAgentSplitPrompt(sourcePath, tempDir)
+        closeArtifactPreview()
+        sendMessage(prompt)
+    }
+
+    private data class StagedLargeDownload(
+        val file: File,
+        val totalBytes: Long,
+        val sha256: String
+    )
+
+    private suspend fun downloadLargeFileViaTerminal(
+        instanceUuid: String,
+        cascadeId: String,
+        workspaceUri: String,
+        rawPathOrUri: String,
+        displayTitle: String,
+        expectedSizeBytes: Long,
+        onProgress: (stageLabel: String, writtenBytes: Long, totalBytes: Long, fraction: Float?) -> Unit
+    ): StagedLargeDownload {
+        val token = UUID.randomUUID().toString().replace("-", "").take(10)
+        val streamId = "agy-dl-$token"
+        val stageDir = File(ctx.cacheDir, "large_downloads").apply { mkdirs() }
+        val stagedFile = File(stageDir, "dl_$token.tmp")
+        var terminalId: String? = null
+        var shellKind: TerminalChunkTransfer.ShellKind? = null
+        var remoteTempDir: String? = null
+        var cmdOffset = 0L
+
+        try {
+            onProgress(bi("正在创建桌面终端...", "Creating desktop terminal..."), 0L, expectedSizeBytes, null)
+            val term = rpcClient.createTerminal(
+                instanceUuid = instanceUuid,
+                workspaceUri = workspaceUri,
+                conversationId = cascadeId,
+                skipAdopt = true
+            )
+            terminalId = term.terminalId
+            val detectedShell = TerminalChunkTransfer.detectShellKind(term.title, term.cwd, rawPathOrUri)
+            shellKind = detectedShell
+            val sourcePath = TerminalChunkTransfer.toShellFilePath(rawPathOrUri, detectedShell)
+            val tempDir = TerminalChunkTransfer.buildTempDirPath(sourcePath, term.cwd, detectedShell, token)
+            remoteTempDir = tempDir
+            ConnectionLogStore.info(
+                "DL",
+                "Large download start file='$displayTitle' size=$expectedSizeBytes shell=$detectedShell tempDir=$tempDir"
+            )
+
+            onProgress(bi("正在请求桌面切片 (4MB/片)...", "Staging 4MB chunks on desktop..."), 0L, expectedSizeBytes, null)
+            delay(400L)
+            val chunkCmd = TerminalChunkTransfer.buildChunkCommand(
+                shellKind = detectedShell,
+                sourceFilePath = sourcePath,
+                tempDirPath = tempDir
+            )
+            cmdOffset = rpcClient.sendTerminalCommand(instanceUuid, term.terminalId, chunkCmd, streamId, cmdOffset)
+
+            val manifestUri = TerminalChunkTransfer.toDesktopFileUri(
+                TerminalChunkTransfer.joinChildPath(tempDir, TerminalChunkTransfer.MANIFEST_FILE_NAME, detectedShell)
+            )
+            val manifestDeadline = System.currentTimeMillis() + TerminalChunkTransfer.MANIFEST_WAIT_TIMEOUT_MS
+            var manifest: TerminalChunkTransfer.ChunkManifest? = null
+            while (System.currentTimeMillis() < manifestDeadline) {
+                val meta = rpcClient.statRemoteFileMeta(instanceUuid, cascadeId, manifestUri, workspaceUri)
+                if (meta != null && meta.sizeBytes > 0L) {
+                    val manifestPayload = rpcClient.readRemoteFile(
+                        instanceUuid = instanceUuid,
+                        cascadeId = cascadeId,
+                        rawPathOrUri = manifestUri,
+                        workspaceUri = workspaceUri,
+                        expectedSizeBytes = meta.sizeBytes
+                    )
+                    val json = String(manifestPayload.rawBytes, Charsets.UTF_8)
+                    manifest = TerminalChunkTransfer.parseManifestJson(json)
+                    break
+                }
+                delay(TerminalChunkTransfer.MANIFEST_POLL_INTERVAL_MS)
+            }
+            val readyManifest = manifest
+                ?: throw java.io.IOException(bi("等待桌面分片清单超时", "Timed out waiting for desktop chunk manifest"))
+
+            ConnectionLogStore.info(
+                "DL",
+                "Manifest ready total=${readyManifest.totalSize} chunks=${readyManifest.chunkCount} sha=${readyManifest.sha256.take(12)}"
+            )
+            val verifiedSha = FileOutputStream(stagedFile).use { fos ->
+                TerminalChunkTransfer.streamMergeChunksToOutput(
+                    manifest = readyManifest,
+                    out = fos,
+                    fetchChunk = { chunk, _ ->
+                        val chunkUri = TerminalChunkTransfer.toDesktopFileUri(
+                            TerminalChunkTransfer.joinChildPath(tempDir, chunk.name, detectedShell)
+                        )
+                        rpcClient.readRemoteFile(
+                            instanceUuid = instanceUuid,
+                            cascadeId = cascadeId,
+                            rawPathOrUri = chunkUri,
+                            workspaceUri = workspaceUri,
+                            expectedSizeBytes = chunk.size
+                        ).rawBytes
+                    },
+                    onProgress = { written, total, doneChunks, totalChunks ->
+                        val frac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+                        val mbDone = String.format(java.util.Locale.US, "%.1f", written / (1024.0 * 1024.0))
+                        val mbTot = String.format(java.util.Locale.US, "%.1f", total / (1024.0 * 1024.0))
+                        onProgress(
+                            bi(
+                                "分片 $doneChunks/$totalChunks · $mbDone / $mbTot MB",
+                                "Chunk $doneChunks/$totalChunks · $mbDone / $mbTot MB"
+                            ),
+                            written,
+                            total,
+                            frac
+                        )
+                    }
+                )
+            }
+            ConnectionLogStore.info("DL", "Large download verified sha=${verifiedSha.take(12)} bytes=${readyManifest.totalSize}")
+            return StagedLargeDownload(
+                file = stagedFile,
+                totalBytes = readyManifest.totalSize,
+                sha256 = verifiedSha
+            )
+        } catch (t: Throwable) {
+            stagedFile.delete()
+            throw t
+        } finally {
+            withContext(NonCancellable) {
+                val tid = terminalId
+                val sk = shellKind
+                val dir = remoteTempDir
+                if (tid != null && sk != null && dir != null) {
+                    runCatching {
+                        val cleanup = TerminalChunkTransfer.buildCleanupCommand(sk, dir)
+                        rpcClient.sendTerminalCommand(instanceUuid, tid, cleanup, streamId, cmdOffset)
+                        delay(250L)
+                    }.onFailure { ConnectionLogStore.warn("DL", "Remote chunk cleanup failed: ${it.message}") }
+                }
+                if (tid != null) {
+                    runCatching { rpcClient.closeTerminal(instanceUuid, tid, force = true) }
+                        .onFailure { ConnectionLogStore.warn("DL", "CloseTerminal failed: ${it.message}") }
+                }
+            }
+        }
+    }
+
+    fun cancelActiveDownload() {
+        downloadJob?.cancel()
+        downloadJob = null
+        _activeDownload.value = null
+        _artifactPreview.value = _artifactPreview.value?.copy(
+            isDownloading = false,
+            downloadProgress = null
+        )
     }
 
     fun openUserMediaPreview(media: UserMediaAttachment) {
@@ -2602,41 +3186,107 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun closeArtifactPreview() {
         previewJob?.cancel()
+        downloadJob?.cancel()
         _artifactPreview.value = null
     }
 
-    fun downloadArtifactToPhone(item: ArtifactItem, onResult: (Result<String>) -> Unit) {
+    fun downloadArtifactToPhone(
+        item: ArtifactItem,
+        onResult: (Result<ArtifactDownloader.SaveDownloadResult>) -> Unit
+    ) {
         val uuid = _activeInstanceUuid.value
         val cid = _activeCascadeId.value.orEmpty()
-        viewModelScope.launch {
-            val result = runCatching {
+        downloadJob?.cancel()
+        downloadJob = viewModelScope.launch {
+            try {
                 val cachedBytes = item.contentBytes ?: item.contentText?.takeIf { !item.isImage }?.toByteArray(Charsets.UTF_8)
                 val (fileName, bytes) = if (cachedBytes != null) {
                     item.name to cachedBytes
                 } else {
                     checkNotNull(uuid) { bi("桌面实例未连接", "Desktop instance not connected") }
+                    val ws = _workspaces.value.firstOrNull().orEmpty()
+                    _activeDownload.value = ActiveDownloadState(
+                        uri = item.uri,
+                        fileName = item.name,
+                        stageLabel = bi("检查文件信息...", "Checking file info...")
+                    )
+                    val meta = rpcClient.statRemoteFileMeta(uuid, cid, item.uri, ws)
+                    val expectedSize = meta?.sizeBytes ?: item.sizeBytes
+                    val resolvedUri = meta?.uri ?: item.uri
+                    val resolvedName = meta?.fileName?.ifBlank { item.name } ?: item.name
+                    if (expectedSize > ArtifactDownloader.SERVER_MAX_READ_FILE_BYTES) {
+                        val staged = downloadLargeFileViaTerminal(
+                            instanceUuid = uuid,
+                            cascadeId = cid,
+                            workspaceUri = ws,
+                            rawPathOrUri = resolvedUri,
+                            displayTitle = resolvedName,
+                            expectedSizeBytes = expectedSize
+                        ) { stage, written, total, frac ->
+                            _activeDownload.value = ActiveDownloadState(
+                                uri = resolvedUri,
+                                fileName = resolvedName,
+                                receivedBytes = written,
+                                totalBytes = total,
+                                progress = frac,
+                                stageLabel = stage
+                            )
+                        }
+                        _activeDownload.value = null
+                        saveOrPromptFileConflict(
+                            fileName = resolvedName,
+                            stagedFile = staged.file,
+                            mimeType = ArtifactDownloader.guessMimeType(resolvedName),
+                            previewUri = resolvedUri,
+                            onResult = onResult
+                        )
+                        return@launch
+                    }
+                    _activeDownload.value = ActiveDownloadState(
+                        uri = resolvedUri,
+                        fileName = resolvedName,
+                        totalBytes = expectedSize,
+                        progress = if (expectedSize > 0L) 0f else null
+                    )
                     val payload = rpcClient.readRemoteFile(
                         instanceUuid = uuid,
                         cascadeId = cid,
-                        rawPathOrUri = item.uri,
-                        workspaceUri = _workspaces.value.firstOrNull().orEmpty()
-                    )
+                        rawPathOrUri = resolvedUri,
+                        workspaceUri = ws,
+                        expectedSizeBytes = expectedSize
+                    ) { received, total ->
+                        val effTotal = if (total > 0L) total else expectedSize
+                        val frac = if (effTotal > 0L) (received.toFloat() / effTotal.toFloat()).coerceIn(0f, 1f) else null
+                        _activeDownload.value = ActiveDownloadState(
+                            uri = resolvedUri,
+                            fileName = resolvedName,
+                            receivedBytes = received,
+                            totalBytes = effTotal,
+                            progress = frac
+                        )
+                    }
                     payload.fileName.ifBlank { item.name } to payload.rawBytes
                 }
-                withContext(Dispatchers.IO) {
-                    ArtifactDownloader.saveToDownloads(
-                        context = ctx,
-                        fileName = fileName,
-                        bytes = bytes,
-                        mimeType = ArtifactDownloader.guessMimeType(fileName)
-                    )
-                }
+                _activeDownload.value = null
+                saveOrPromptDownloadConflict(
+                    fileName = fileName,
+                    bytes = bytes,
+                    mimeType = ArtifactDownloader.guessMimeType(fileName),
+                    onResult = onResult
+                )
+            } catch (c: CancellationException) {
+                _activeDownload.value = null
+                throw c
+            } catch (t: Throwable) {
+                _activeDownload.value = null
+                onResult(Result.failure(t))
             }
-            onResult(result)
         }
     }
 
-    fun downloadCurrentPreviewToPhone(onResult: (Result<String>) -> Unit) {
+    fun downloadCurrentPreviewToPhone(
+        onResult: (Result<ArtifactDownloader.SaveDownloadResult>) -> Unit
+    ) {
         val state = _artifactPreview.value ?: run {
             onResult(Result.failure(IllegalStateException(bi("没有可下载的预览内容", "No preview content to download"))))
             return
@@ -2647,18 +3297,246 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    ArtifactDownloader.saveToDownloads(
-                        context = ctx,
-                        fileName = state.title,
-                        bytes = bytes,
-                        mimeType = state.mimeType
-                    )
+            saveOrPromptDownloadConflict(
+                fileName = state.title,
+                bytes = bytes,
+                mimeType = state.mimeType,
+                onResult = onResult
+            )
+        }
+    }
+
+    private suspend fun saveOrPromptDownloadConflict(
+        fileName: String,
+        bytes: ByteArray,
+        mimeType: String,
+        onResult: (Result<ArtifactDownloader.SaveDownloadResult>) -> Unit
+    ) {
+        val safeName = ArtifactDownloader.sanitizeFileName(fileName)
+        val conflict = withContext(Dispatchers.IO) {
+            ArtifactDownloader.checkDownloadConflict(ctx, safeName)
+        }
+        if (conflict != null) {
+            val suggested = withContext(Dispatchers.IO) {
+                ArtifactDownloader.pickUniqueFileName(conflict) { candidate ->
+                    ArtifactDownloader.checkDownloadConflict(ctx, candidate) != null
                 }
             }
-            onResult(result)
+            _downloadConflict.value = DownloadConflictPrompt(
+                fileName = conflict,
+                suggestedRename = suggested,
+                mimeType = mimeType,
+                bytes = bytes,
+                onResult = onResult
+            )
+            return
         }
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                ArtifactDownloader.saveToDownloads(
+                    context = ctx,
+                    fileName = safeName,
+                    bytes = bytes,
+                    mimeType = mimeType,
+                    conflictResolution = ArtifactDownloader.ConflictResolution.RENAME
+                )
+            }
+        }
+        onResult(result)
+    }
+
+    fun copyLocalFileToUri(
+        sourceUri: Uri,
+        destUri: Uri,
+        onResult: (Result<Unit>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = runCatching {
+                withContext(Dispatchers.IO) {
+                    ArtifactDownloader.copyUriToUri(ctx, sourceUri, destUri)
+                }
+            }
+            onResult(res)
+        }
+    }
+
+    private fun attachSavedLocalToPreviewIfMatch(previewUri: String, saved: ArtifactDownloader.SaveDownloadResult) {
+        if (previewUri.isBlank() || saved.localUri.isBlank()) return
+        val cur = _artifactPreview.value ?: return
+        if (cur.uri == previewUri) {
+            _artifactPreview.value = cur.copy(
+                savedLocalUri = saved.localUri,
+                savedLocalPath = saved.displayPath,
+                savedLocalFileName = saved.fileName
+            )
+        }
+    }
+
+    private suspend fun saveOrPromptFileConflict(
+        fileName: String,
+        stagedFile: File,
+        mimeType: String,
+        previewUri: String = "",
+        onResult: (Result<ArtifactDownloader.SaveDownloadResult>) -> Unit
+    ) {
+        val safeName = ArtifactDownloader.sanitizeFileName(fileName)
+        val conflict = withContext(Dispatchers.IO) {
+            ArtifactDownloader.checkDownloadConflict(ctx, safeName)
+        }
+        if (conflict != null) {
+            val suggested = withContext(Dispatchers.IO) {
+                ArtifactDownloader.pickUniqueFileName(conflict) { candidate ->
+                    ArtifactDownloader.checkDownloadConflict(ctx, candidate) != null
+                }
+            }
+            _downloadConflict.value = DownloadConflictPrompt(
+                fileName = conflict,
+                suggestedRename = suggested,
+                mimeType = mimeType,
+                stagedFile = stagedFile,
+                previewUri = previewUri,
+                onResult = onResult
+            )
+            return
+        }
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                try {
+                    ArtifactDownloader.copyFileToDownloads(
+                        context = ctx,
+                        sourceFile = stagedFile,
+                        fileName = safeName,
+                        mimeType = mimeType,
+                        conflictResolution = ArtifactDownloader.ConflictResolution.RENAME
+                    )
+                } finally {
+                    stagedFile.delete()
+                }
+            }
+        }
+        result.onSuccess { attachSavedLocalToPreviewIfMatch(previewUri, it) }
+        onResult(result)
+    }
+
+    fun resolveDownloadConflict(resolution: ArtifactDownloader.ConflictResolution?) {
+        val prompt = _downloadConflict.value ?: return
+        _downloadConflict.value = null
+        if (resolution == null) {
+            prompt.stagedFile?.delete()
+            return
+        }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    val file = prompt.stagedFile
+                    if (file != null) {
+                        try {
+                            ArtifactDownloader.copyFileToDownloads(
+                                context = ctx,
+                                sourceFile = file,
+                                fileName = prompt.fileName,
+                                mimeType = prompt.mimeType,
+                                conflictResolution = resolution
+                            )
+                        } finally {
+                            file.delete()
+                        }
+                    } else {
+                        ArtifactDownloader.saveToDownloads(
+                            context = ctx,
+                            fileName = prompt.fileName,
+                            bytes = prompt.bytes ?: ByteArray(0),
+                            mimeType = prompt.mimeType,
+                            conflictResolution = resolution
+                        )
+                    }
+                }
+            }
+            result.onSuccess { attachSavedLocalToPreviewIfMatch(prompt.previewUri, it) }
+            prompt.onResult(result)
+        }
+    }
+
+    private suspend fun fetchHistoryPage(
+        instanceUuid: String,
+        cascadeId: String,
+        startIndex: Int,
+        endIndexExclusive: Int
+    ): Pair<List<CascadeStepItem>, Boolean> {
+        val summary = _trajectories.value.firstOrNull { it.cascadeId == cascadeId }
+        val isCloud = DirectCloudClient.isCloudCascadeId(cascadeId) || (summary?.isCloud == true)
+        val subId = activeSubscriberId
+        if (!isCloud &&
+            activeStreamHealthyForPaging &&
+            activeStreamCascadeId == cascadeId &&
+            subId.isNotBlank() &&
+            !rpcClient.hostCapabilities.isMethodUnsupported(instanceUuid, "RequestAgentStatePageUpdate")
+        ) {
+            val expectedCount = (endIndexExclusive - startIndex).coerceAtLeast(1)
+            val collected = LinkedHashMap<Int, CascadeStepItem>()
+            var collectorJob: Job? = null
+            var settleJob: Job? = null
+            try {
+                val matched = coroutineScope {
+                    val done = CompletableDeferred<Unit>()
+                    collectorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                        streamStepBatches.collect { (batchCid, batchSteps) ->
+                            if (batchCid != cascadeId) return@collect
+                            var hitAny = false
+                            for (step in batchSteps) {
+                                if (step.index in startIndex until endIndexExclusive) {
+                                    collected[step.index] = step
+                                    hitAny = true
+                                }
+                            }
+                            if (collected.size >= expectedCount) {
+                                settleJob?.cancel()
+                                done.complete(Unit)
+                            } else if (hitAny && settleJob == null) {
+                                settleJob = launch {
+                                    delay(160L)
+                                    done.complete(Unit)
+                                }
+                            }
+                        }
+                    }
+                    rpcClient.requestAgentStatePageUpdate(
+                        instanceUuid = instanceUuid,
+                        conversationId = cascadeId,
+                        subscriberId = subId,
+                        startIndex = startIndex,
+                        endIndexExclusive = endIndexExclusive
+                    )
+                    withTimeoutOrNull(3_500L) { done.await() }
+                    settleJob?.cancel()
+                    collectorJob?.cancel()
+                    collected.entries.sortedBy { it.key }.map { it.value }
+                }
+                if (matched.isNotEmpty()) {
+                    return matched to true
+                }
+                activeStreamHealthyForPaging = false
+            } catch (c: CancellationException) {
+                settleJob?.cancel()
+                collectorJob?.cancel()
+                throw c
+            } catch (t: Throwable) {
+                settleJob?.cancel()
+                collectorJob?.cancel()
+                if (HostCapabilityRegistry.isMethodUnimplementedError(t)) {
+                    rpcClient.hostCapabilities.recordMethodUnsupported(instanceUuid, "RequestAgentStatePageUpdate")
+                } else {
+                    activeStreamHealthyForPaging = false
+                }
+            }
+        }
+        val fallback = rpcClient.fetchBoundedStepsPage(
+            instanceUuid = instanceUuid,
+            cascadeId = cascadeId,
+            startIndex = startIndex,
+            endIndexExclusive = endIndexExclusive
+        )
+        return fallback to false
     }
 
     /**
@@ -2694,8 +3572,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val pageSize = rpcClient.networkGuard.recommendedHistoryPageSize().coerceAtLeast(30)
                     val start = (curEarliest - pageSize).coerceAtLeast(0)
                     _isLoadingOlderSteps.value = true
-                    val older = try {
-                        rpcClient.fetchBoundedStepsPage(
+                    val (older, alreadyMerged) = try {
+                        fetchHistoryPage(
                             instanceUuid = instanceUuid,
                             cascadeId = cascadeId,
                             startIndex = start,
@@ -2709,7 +3587,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (start == 0) _earliestLoadedStepIndex.value = 0
                         break
                     }
-                    mergeSteps(older)
+                    if (!alreadyMerged) {
+                        mergeSteps(older)
+                    }
                     pages++
                 }
                 ensuredPromptCascadeKey = key
@@ -2765,7 +3645,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sawFirstSnapshot = true
                             _isLoadingWorkspace.value = false
                             _workspaceError.value = null
+                            firstChatSnapshotReady[instanceUuid]?.complete(Unit)
                             scheduleEnsureLoadedBackToLastUserPrompt(instanceUuid, cascadeId)
+                        }
+                        if (cascadeId == activeStreamCascadeId) {
+                            activeStreamHealthyForPaging = true
                         }
                         if (event.trajectoryId.isNotBlank()) {
                             _activeTrajectoryId.value = event.trajectoryId
@@ -2782,6 +3666,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (event.updatedSteps.isNotEmpty()) {
                             mergeSteps(event.updatedSteps)
+                            streamStepBatches.tryEmit(cascadeId to event.updatedSteps)
                         } else {
                             val currentMax = _steps.value.maxOfOrNull { it.index } ?: -1
                             if (event.totalLength > 0 && event.totalLength - 1 > currentMax) {
@@ -2800,6 +3685,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         syncLiveServiceNotification()
                     }
 
+                    activeStreamHealthyForPaging = false
                     if (!sawFirstSnapshot) {
                         val tailOffset = (knownStepCount - winSize).coerceAtLeast(0)
                         val fallback = runCatching {
@@ -2809,13 +3695,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (fallback.isNotEmpty()) mergeSteps(fallback)
                             sawFirstSnapshot = true
                             _isLoadingWorkspace.value = false
+                            firstChatSnapshotReady[instanceUuid]?.complete(Unit)
                             scheduleEnsureLoadedBackToLastUserPrompt(instanceUuid, cascadeId)
                         }
                     }
                     delay(1_200L)
                 } catch (c: CancellationException) {
+                    activeStreamHealthyForPaging = false
                     throw c
                 } catch (e: Exception) {
+                    activeStreamHealthyForPaging = false
                     val msg = e.message.orEmpty()
                     val isNotFound = msg.contains("not found", ignoreCase = true) ||
                         msg.contains("404") ||
@@ -2849,8 +3738,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         sawFirstSnapshot = true
                         _isLoadingWorkspace.value = false
                         _workspaceError.value = null
+                        firstChatSnapshotReady[instanceUuid]?.complete(Unit)
                     } else if (!sawFirstSnapshot) {
                         _isLoadingWorkspace.value = false
+                        firstChatSnapshotReady[instanceUuid]?.complete(Unit)
                         _workspaceError.value = bi(
                             "加载会话失败: ${e.message ?: "连接中断"}",
                             "Failed to load conversation: ${e.message ?: "Connection lost"}"

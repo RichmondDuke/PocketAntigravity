@@ -20,7 +20,14 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -44,7 +51,13 @@ import com.agyclient.app.ui.screens.QrScannerScreen
 import com.agyclient.app.ui.screens.SettingsScreen
 import com.agyclient.app.ui.screens.TurnDiffScreen
 import com.agyclient.app.ui.screens.WorkspaceScreen
+import com.agyclient.app.ui.theme.AgyBodyText
 import com.agyclient.app.ui.theme.AgyClientTheme
+import com.agyclient.app.ui.theme.AgyCyan
+import com.agyclient.app.ui.theme.AgyMuted
+import com.agyclient.app.ui.theme.AgyPrimary
+import com.agyclient.app.ui.theme.AgySurfaceObsidian
+import com.agyclient.app.ui.theme.AgyText
 
 class MainActivity : ComponentActivity() {
 
@@ -124,10 +137,13 @@ class MainActivity : ComponentActivity() {
                 val diffStatusMessage by viewModel.diffStatusMessage.collectAsState()
                 val isGitBusy by viewModel.isGitBusy.collectAsState()
                 val connectionLogs by viewModel.connectionLogs.collectAsState()
+                val isProbingTerminal by viewModel.isProbingTerminal.collectAsState()
                 val artifacts by viewModel.artifacts.collectAsState()
                 val isLoadingArtifacts by viewModel.isLoadingArtifacts.collectAsState()
                 val artifactStatusMessage by viewModel.artifactStatusMessage.collectAsState()
                 val artifactPreview by viewModel.artifactPreview.collectAsState()
+                val downloadConflict by viewModel.downloadConflict.collectAsState()
+                val activeDownload by viewModel.activeDownload.collectAsState()
                 val usageSnapshot by viewModel.usageSnapshot.collectAsState()
                 val isRefreshingUsage by viewModel.isRefreshingUsage.collectAsState()
 
@@ -138,6 +154,7 @@ class MainActivity : ComponentActivity() {
                 var showConnectionLogs by remember { mutableStateOf(false) }
                 var pendingExportLogText by remember { mutableStateOf<String?>(null) }
                 var pendingSaveBytes by remember { mutableStateOf<ByteArray?>(null) }
+                var pendingSaveLocalUri by remember { mutableStateOf<android.net.Uri?>(null) }
                 var batteryIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations()) }
                 var pendingConsentAccount by remember { mutableStateOf<Account?>(null) }
 
@@ -145,8 +162,26 @@ class MainActivity : ComponentActivity() {
                     ActivityResultContracts.CreateDocument("*/*")
                 ) { uri ->
                     val bytes = pendingSaveBytes
+                    val srcLocalUri = pendingSaveLocalUri
                     pendingSaveBytes = null
-                    if (uri != null && bytes != null) {
+                    pendingSaveLocalUri = null
+                    if (uri != null && srcLocalUri != null) {
+                        viewModel.copyLocalFileToUri(srcLocalUri, uri) { res ->
+                            res.onSuccess {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    if (appStrings.isEn) "Artifact saved to selected location" else "产物已保存到所选位置",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "${if (appStrings.isEn) "Save failed" else "保存失败"}: ${err.message}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    } else if (uri != null && bytes != null) {
                         runCatching {
                             contentResolver.openOutputStream(uri)?.use { os ->
                                 os.write(bytes)
@@ -530,6 +565,19 @@ class MainActivity : ComponentActivity() {
                     ConnectionLogDialog(
                         entries = connectionLogs,
                         summaryHeader = viewModel.getConnectionSummaryHeader(),
+                        isProbingTerminal = isProbingTerminal,
+                        onProbeTerminal = {
+                            viewModel.probeTerminalGateway { res ->
+                                val msg = if (res.ok) {
+                                    if (appStrings.isEn) "Terminal OK (${res.elapsedMs}ms, ${res.shellKind})"
+                                    else "终端通道可用 (${res.elapsedMs}ms, ${res.shellKind})"
+                                } else {
+                                    if (appStrings.isEn) "Terminal probe failed [${res.stage}]: ${res.detail}"
+                                    else "终端探测失败 [${res.stage}]: ${res.detail}"
+                                }
+                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         onBuildExportText = { viewModel.buildConnectionLogExport() },
                         onSaveToFile = { txt ->
                             pendingExportLogText = txt
@@ -569,6 +617,8 @@ class MainActivity : ComponentActivity() {
                         artifacts = artifacts,
                         isLoading = isLoadingArtifacts,
                         statusMessage = artifactStatusMessage,
+                        activeDownload = activeDownload,
+                        onCancelDownload = { viewModel.cancelActiveDownload() },
                         onRefresh = { viewModel.loadArtifacts() },
                         onPreview = { item ->
                             showArtifactsSheet = false
@@ -576,12 +626,16 @@ class MainActivity : ComponentActivity() {
                         },
                         onDownload = { item ->
                             viewModel.downloadArtifactToPhone(item) { res ->
-                                res.onSuccess { path ->
-                                    Toast.makeText(
-                                        this@MainActivity,
-                                        if (appStrings.isEn) "Downloaded to $path" else "已下载到 $path",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
+                                res.onSuccess { saved ->
+                                    val msg = when {
+                                        saved.overwritten ->
+                                            if (appStrings.isEn) "Overwrote ${saved.displayPath}" else "已覆盖保存到 ${saved.displayPath}"
+                                        saved.renamedFromConflict ->
+                                            if (appStrings.isEn) "Saved copy as ${saved.displayPath}" else "重名已自动保存为 ${saved.displayPath}"
+                                        else ->
+                                            if (appStrings.isEn) "Downloaded to ${saved.displayPath}" else "已下载到 ${saved.displayPath}"
+                                    }
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                 }.onFailure { err ->
                                     Toast.makeText(
                                         this@MainActivity,
@@ -599,14 +653,41 @@ class MainActivity : ComponentActivity() {
                     ArtifactPreviewDialog(
                         state = previewState,
                         onRetry = { viewModel.retryArtifactPreview() },
-                        onDownloadToDevice = {
-                            viewModel.downloadCurrentPreviewToPhone { res ->
-                                res.onSuccess { path ->
+                        onStartDeferredDownload = {
+                            viewModel.startDeferredPreviewDownload { res ->
+                                res.onSuccess { saved ->
+                                    val msg = when {
+                                        saved.overwritten ->
+                                            if (appStrings.isEn) "Overwrote ${saved.displayPath}" else "已覆盖保存到 ${saved.displayPath}"
+                                        saved.renamedFromConflict ->
+                                            if (appStrings.isEn) "Saved copy as ${saved.displayPath}" else "重名已自动保存为 ${saved.displayPath}"
+                                        else ->
+                                            if (appStrings.isEn) "Downloaded to ${saved.displayPath}" else "已下载到 ${saved.displayPath}"
+                                    }
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                                }.onFailure { err ->
                                     Toast.makeText(
                                         this@MainActivity,
-                                        if (appStrings.isEn) "Downloaded to $path" else "已下载到 $path",
-                                        Toast.LENGTH_SHORT
+                                        "${if (appStrings.isEn) "Download failed" else "下载失败"}: ${err.message}",
+                                        Toast.LENGTH_LONG
                                     ).show()
+                                }
+                            }
+                        },
+                        onAskAgentToSplit = { viewModel.sendAgentSplitFallbackPrompt() },
+                        onCancelDownload = { viewModel.cancelActiveDownload() },
+                        onDownloadToDevice = {
+                            viewModel.downloadCurrentPreviewToPhone { res ->
+                                res.onSuccess { saved ->
+                                    val msg = when {
+                                        saved.overwritten ->
+                                            if (appStrings.isEn) "Overwrote ${saved.displayPath}" else "已覆盖保存到 ${saved.displayPath}"
+                                        saved.renamedFromConflict ->
+                                            if (appStrings.isEn) "Saved copy as ${saved.displayPath}" else "重名已自动保存为 ${saved.displayPath}"
+                                        else ->
+                                            if (appStrings.isEn) "Downloaded to ${saved.displayPath}" else "已下载到 ${saved.displayPath}"
+                                    }
+                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                                 }.onFailure { err ->
                                     Toast.makeText(
                                         this@MainActivity,
@@ -617,33 +698,58 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onSaveAs = {
-                            val bytes = previewState.rawBytes ?: previewState.textContent?.toByteArray(Charsets.UTF_8)
-                            if (bytes != null) {
-                                pendingSaveBytes = bytes
-                                runCatching { saveArtifactAsLauncher.launch(previewState.title) }.onFailure { err ->
-                                    pendingSaveBytes = null
+                            if (previewState.hasLocalFile) {
+                                pendingSaveBytes = null
+                                pendingSaveLocalUri = android.net.Uri.parse(previewState.savedLocalUri)
+                                val suggested = previewState.savedLocalFileName.ifBlank { previewState.title }
+                                runCatching { saveArtifactAsLauncher.launch(suggested) }.onFailure { err ->
+                                    pendingSaveLocalUri = null
                                     Toast.makeText(
                                         this@MainActivity,
                                         "${if (appStrings.isEn) "Cannot open file picker" else "无法打开文件选择器"}: ${err.message}",
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
+                            } else {
+                                val bytes = previewState.rawBytes ?: previewState.textContent?.toByteArray(Charsets.UTF_8)
+                                if (bytes != null) {
+                                    pendingSaveLocalUri = null
+                                    pendingSaveBytes = bytes
+                                    runCatching { saveArtifactAsLauncher.launch(previewState.title) }.onFailure { err ->
+                                        pendingSaveBytes = null
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "${if (appStrings.isEn) "Cannot open file picker" else "无法打开文件选择器"}: ${err.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
                             }
                         },
                         onShare = {
-                            val bytes = previewState.rawBytes ?: previewState.textContent?.toByteArray(Charsets.UTF_8)
-                            if (bytes != null) {
-                                runCatching {
-                                    startActivity(
-                                        ArtifactDownloader.createShareOrOpenIntent(
-                                            context = this@MainActivity,
-                                            fileName = previewState.title,
-                                            bytes = bytes,
-                                            mimeType = previewState.mimeType,
-                                            openView = false
-                                        )
+                            val shareName = previewState.savedLocalFileName.ifBlank { previewState.title }
+                            val shareIntent = if (previewState.hasLocalFile) {
+                                ArtifactDownloader.createShareOrOpenIntentFromUri(
+                                    context = this@MainActivity,
+                                    localUri = android.net.Uri.parse(previewState.savedLocalUri),
+                                    fileName = shareName,
+                                    mimeType = previewState.mimeType,
+                                    openView = false
+                                )
+                            } else {
+                                val bytes = previewState.rawBytes ?: previewState.textContent?.toByteArray(Charsets.UTF_8)
+                                bytes?.let {
+                                    ArtifactDownloader.createShareOrOpenIntent(
+                                        context = this@MainActivity,
+                                        fileName = previewState.title,
+                                        bytes = it,
+                                        mimeType = previewState.mimeType,
+                                        openView = false
                                     )
-                                }.onFailure { err ->
+                                }
+                            }
+                            if (shareIntent != null) {
+                                runCatching { startActivity(shareIntent) }.onFailure { err ->
                                     Toast.makeText(
                                         this@MainActivity,
                                         "${if (appStrings.isEn) "Share failed" else "分享失败"}: ${err.message}",
@@ -653,19 +759,29 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onOpenExternal = {
-                            val bytes = previewState.rawBytes ?: previewState.textContent?.toByteArray(Charsets.UTF_8)
-                            if (bytes != null) {
-                                runCatching {
-                                    startActivity(
-                                        ArtifactDownloader.createShareOrOpenIntent(
-                                            context = this@MainActivity,
-                                            fileName = previewState.title,
-                                            bytes = bytes,
-                                            mimeType = previewState.mimeType,
-                                            openView = true
-                                        )
+                            val openName = previewState.savedLocalFileName.ifBlank { previewState.title }
+                            val viewIntent = if (previewState.hasLocalFile) {
+                                ArtifactDownloader.createShareOrOpenIntentFromUri(
+                                    context = this@MainActivity,
+                                    localUri = android.net.Uri.parse(previewState.savedLocalUri),
+                                    fileName = openName,
+                                    mimeType = previewState.mimeType,
+                                    openView = true
+                                )
+                            } else {
+                                val bytes = previewState.rawBytes ?: previewState.textContent?.toByteArray(Charsets.UTF_8)
+                                bytes?.let {
+                                    ArtifactDownloader.createShareOrOpenIntent(
+                                        context = this@MainActivity,
+                                        fileName = previewState.title,
+                                        bytes = it,
+                                        mimeType = previewState.mimeType,
+                                        openView = true
                                     )
-                                }.onFailure {
+                                }
+                            }
+                            if (viewIntent != null) {
+                                runCatching { startActivity(viewIntent) }.onFailure {
                                     Toast.makeText(
                                         this@MainActivity,
                                         if (appStrings.isEn) "No app found to open this file type" else "未找到可打开此类型文件的应用",
@@ -676,6 +792,65 @@ class MainActivity : ComponentActivity() {
                         },
                         onOpenNestedPath = { nestedPath -> viewModel.openLocalFilePreview(nestedPath) },
                         onDismiss = { viewModel.closeArtifactPreview() }
+                    )
+                }
+
+                downloadConflict?.let { conflict ->
+                    AlertDialog(
+                        onDismissRequest = { viewModel.resolveDownloadConflict(null) },
+                        containerColor = AgySurfaceObsidian,
+                        title = {
+                            Text(
+                                text = if (appStrings.isEn) "File Already Exists" else "文件已存在",
+                                color = AgyText,
+                                fontSize = 16.sp
+                            )
+                        },
+                        text = {
+                            Text(
+                                text = if (appStrings.isEn) {
+                                    "\"${conflict.fileName}\" already exists in Download/PocketAntigravity.\nOverwrite it, or save automatically as \"${conflict.suggestedRename}\"?"
+                                } else {
+                                    "默认目录 Download/PocketAntigravity 已存在「${conflict.fileName}」。\n请选择覆盖原文件，或自动重命名为「${conflict.suggestedRename}」。"
+                                },
+                                color = AgyBodyText,
+                                fontSize = 13.5.sp
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    viewModel.resolveDownloadConflict(ArtifactDownloader.ConflictResolution.OVERWRITE)
+                                }
+                            ) {
+                                Text(
+                                    text = if (appStrings.isEn) "Overwrite" else "覆盖",
+                                    color = AgyPrimary
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = { viewModel.resolveDownloadConflict(null) }
+                                ) {
+                                    Text(
+                                        text = if (appStrings.isEn) "Cancel" else "取消",
+                                        color = AgyMuted
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        viewModel.resolveDownloadConflict(ArtifactDownloader.ConflictResolution.RENAME)
+                                    }
+                                ) {
+                                    Text(
+                                        text = if (appStrings.isEn) "Auto-Rename" else "自动重命名",
+                                        color = AgyCyan
+                                    )
+                                }
+                            }
+                        }
                     )
                 }
                 }

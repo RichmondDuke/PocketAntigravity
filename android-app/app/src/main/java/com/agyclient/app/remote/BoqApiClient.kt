@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.Dispatcher
+import okhttp3.Dns
 import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -33,9 +34,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.concurrent.ConcurrentHashMap
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -53,24 +56,30 @@ import kotlin.coroutines.coroutineContext
  * on `https://antigravity.google.com` (and `cloudcode-pa.googleapis.com` fallback).
  */
 class BoqApiClient(
-    private val authManager: GoogleAuthManager,
+    private val authManager: GoogleAuthManager?,
     baseClient: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(Dispatcher().apply {
             maxRequests = 64
             maxRequestsPerHost = 16
         })
-        .connectTimeout(10, TimeUnit.SECONDS)
+        .dns(Ipv4OnlyDns)
+        .connectTimeout(6, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(25, TimeUnit.SECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
-        .build()
+        .build(),
+    private val sessionProvider: (suspend (Boolean) -> AuthSession)? = null
 ) {
     private val diagClient: OkHttpClient = baseClient.newBuilder()
         .eventListenerFactory(DiagnosticEventListenerFactory)
         .build()
     private val unaryClient: OkHttpClient = diagClient
+    private val downloadClient: OkHttpClient = diagClient.newBuilder()
+        .readTimeout(60, TimeUnit.SECONDS)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
     private val streamClient: OkHttpClient = diagClient.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .callTimeout(0, TimeUnit.MILLISECONDS)
@@ -98,7 +107,7 @@ class BoqApiClient(
      * `retrieveUserQuota`, and `fetchAvailableModels` when desktop peer omits quota buckets).
      */
     suspend fun postDirectCloudCodeJson(method: String, jsonBody: String = "{}"): String {
-        var session = authManager.ensureValidSession()
+        var session = getValidSession()
         if (session.mode == AuthMode.SAPISID_COOKIE || session.mode == AuthMode.NONE || session.accessToken.isBlank()) {
             throw BoqRpcException(401, 16, "CloudCode v1internal requires OAuth Bearer token")
         }
@@ -138,7 +147,7 @@ class BoqApiClient(
 
         var res = doPost(session)
         if (res.code == 401) {
-            session = authManager.ensureValidSession(forceRefresh = true)
+            session = getValidSession(forceRefresh = true)
             res = doPost(session)
         }
         val elapsed = System.currentTimeMillis() - t0
@@ -158,7 +167,8 @@ class BoqApiClient(
     }
 
     suspend fun getValidSession(forceRefresh: Boolean = false): AuthSession =
-        authManager.ensureValidSession(forceRefresh)
+        sessionProvider?.invoke(forceRefresh)
+            ?: checkNotNull(authManager) { "GoogleAuthManager not configured" }.ensureValidSession(forceRefresh)
 
     fun resolveAicodeOrigin(): String {
         val lower = baseUrl.lowercase()
@@ -277,6 +287,28 @@ class BoqApiClient(
         return BoqJspbCodec.decodeProxyCommandResponse(raw)
     }
 
+    suspend fun proxyCommandWithProgress(
+        instanceUuid: String,
+        rpcPath: String,
+        payload: ByteArray,
+        extraHeaders: Map<String, String> = emptyMap(),
+        onProgress: (bytesRead: Long, contentLength: Long) -> Unit
+    ): BoqJspbCodec.ProxyResponseData {
+        val headers = LinkedHashMap<String, String>(extraHeaders).apply {
+            putIfAbsent("x-jetski-remote-control-surface", "iframe")
+            putIfAbsent("connect-protocol-version", "1")
+            putIfAbsent("accept-encoding", "gzip")
+        }
+        val raw = executeUnary(
+            methodName = "ProxyCommand",
+            jspbBody = BoqJspbCodec.encodeProxyCommandRequest(instanceUuid, rpcPath, payload, headers),
+            uniqueSuffix = rpcPath.substringAfterLast('/'),
+            clientOverride = downloadClient,
+            onBodyProgress = onProgress
+        )
+        return BoqJspbCodec.decodeProxyCommandResponse(raw)
+    }
+
     suspend fun initiateMeshSession(
         targetInstanceId: String,
         clientInstanceId: String,
@@ -334,7 +366,7 @@ class BoqApiClient(
         extraHeaders: Map<String, String> = emptyMap(),
         onChunk: suspend (BoqJspbCodec.ProxyResponseData) -> Unit
     ) {
-        val session = authManager.ensureValidSession()
+        val session = getValidSession()
         val headers = LinkedHashMap<String, String>(extraHeaders).apply {
             putIfAbsent("x-jetski-remote-control-surface", "iframe")
             putIfAbsent("connect-protocol-version", "1")
@@ -515,30 +547,33 @@ class BoqApiClient(
     private suspend fun executeUnary(
         methodName: String,
         jspbBody: String,
-        uniqueSuffix: String? = null
+        uniqueSuffix: String? = null,
+        clientOverride: OkHttpClient? = null,
+        onBodyProgress: ((bytesRead: Long, contentLength: Long) -> Unit)? = null
     ): String {
         val label = if (uniqueSuffix.isNullOrBlank()) methodName else "$methodName/$uniqueSuffix"
         val isPollNoise = methodName == "PollSignalingMessages"
         val t0 = System.currentTimeMillis()
-        var session = authManager.ensureValidSession()
+        var session = getValidSession()
         var apiKey = resolveRelayApiKey()
         val url = buildRpcUrl(methodName, uniqueSuffix)
 
         if (!isPollNoise) {
             ConnectionLogStore.info("BOQ", "-> $label (mode=${session.mode.name})")
         }
-        val firstAttempt = executeRawPost(url, jspbBody, session, apiKey)
+        val activeClient = clientOverride ?: unaryClient
+        val firstAttempt = executeRawPost(url, jspbBody, session, apiKey, activeClient, onBodyProgress)
         val resultAttempt = when {
             (firstAttempt.code == 400 || firstAttempt.code == 403) &&
                 firstAttempt.body.contains("API_KEY_INVALID", ignoreCase = true) -> {
                 ConnectionLogStore.warn("BOQ", "<- $label API_KEY_INVALID, refreshing key...")
                 apiKey = resolveRelayApiKey(forceRefresh = true)
-                executeRawPost(url, jspbBody, session, apiKey)
+                executeRawPost(url, jspbBody, session, apiKey, activeClient, onBodyProgress)
             }
             firstAttempt.code == 401 && session.mode != AuthMode.SAPISID_COOKIE -> {
                 ConnectionLogStore.warn("BOQ", "<- $label HTTP 401, refreshing OAuth token...")
-                session = authManager.ensureValidSession(forceRefresh = true)
-                executeRawPost(url, jspbBody, session, apiKey)
+                session = getValidSession(forceRefresh = true)
+                executeRawPost(url, jspbBody, session, apiKey, activeClient, onBodyProgress)
             }
             else -> firstAttempt
         }
@@ -566,10 +601,12 @@ class BoqApiClient(
         url: String,
         jspbBody: String,
         session: AuthSession,
-        apiKey: String
+        apiKey: String,
+        client: OkHttpClient = unaryClient,
+        onBodyProgress: ((bytesRead: Long, contentLength: Long) -> Unit)? = null
     ): HttpResult = suspendCancellableCoroutine { cont ->
         val req = buildBoqPostRequest(url, jspbBody, session, apiKey)
-        val call = unaryClient.newCall(req)
+        val call = client.newCall(req)
         cont.invokeOnCancellation {
             runCatching { call.cancel() }
         }
@@ -581,7 +618,34 @@ class BoqApiClient(
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
                     try {
-                        val body = resp.body?.string().orEmpty()
+                        val bodyObj = resp.body
+                        val body = if (onBodyProgress == null || bodyObj == null) {
+                            bodyObj?.string().orEmpty()
+                        } else {
+                            val totalLen = bodyObj.contentLength()
+                            val out = ByteArrayOutputStream()
+                            val buf = ByteArray(16 * 1024)
+                            var readTotal = 0L
+                            var lastEmitMs = 0L
+                            onBodyProgress(0L, totalLen)
+                            bodyObj.byteStream().use { ins ->
+                                while (cont.isActive) {
+                                    val n = ins.read(buf)
+                                    if (n < 0) break
+                                    if (n > 0) {
+                                        out.write(buf, 0, n)
+                                        readTotal += n
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastEmitMs >= 60L || (totalLen > 0L && readTotal >= totalLen)) {
+                                            lastEmitMs = now
+                                            onBodyProgress(readTotal, totalLen)
+                                        }
+                                    }
+                                }
+                            }
+                            onBodyProgress(readTotal, totalLen)
+                            out.toString(Charsets.UTF_8.name())
+                        }
                         if (cont.isActive) cont.resume(HttpResult(resp.code, body))
                     } catch (t: Throwable) {
                         if (cont.isActive) cont.resumeWithException(t)
@@ -715,6 +779,20 @@ class BoqApiClient(
                 }
             }
         }
+    }
+
+    object Ipv4OnlyDns : Dns {
+        override fun lookup(hostname: String): List<InetAddress> {
+            val all = Dns.SYSTEM.lookup(hostname)
+            val v4 = filterIpv4Only(all)
+            if (v4.isEmpty()) {
+                throw UnknownHostException("No IPv4 address for $hostname (IPv6 disabled)")
+            }
+            return v4
+        }
+
+        fun filterIpv4Only(addresses: List<InetAddress>): List<InetAddress> =
+            addresses.filterIsInstance<Inet4Address>()
     }
 
     companion object {

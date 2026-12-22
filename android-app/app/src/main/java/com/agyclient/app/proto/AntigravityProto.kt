@@ -21,6 +21,7 @@ import com.agyclient.app.data.SlashCommandItem
 import com.agyclient.app.data.StepKind
 import com.agyclient.app.data.StepStatus
 import com.agyclient.app.data.StreamUsageUpdate
+import com.agyclient.app.data.TerminalInfo
 import com.agyclient.app.data.UsageFormatters
 import com.agyclient.app.data.UsageSnapshot
 import com.agyclient.app.data.UserMediaAttachment
@@ -90,10 +91,16 @@ object AntigravityProto {
             put("startIndex", startIndex)
             put("endIndexExclusive", endIndexExclusive)
         }
+        val emptyBounds = JSONObject().apply {
+            put("startIndex", 0)
+            put("endIndexExclusive", 0)
+        }
         return JSONObject().apply {
             put("conversationId", conversationId)
             put("subscriberId", subscriberId)
             put("stepPageBounds", bounds)
+            put("generatorMetadatasPageBounds", emptyBounds)
+            put("executorMetadatasPageBounds", emptyBounds)
         }.toString()
     }
 
@@ -2937,5 +2944,103 @@ object AntigravityProto {
             out.add(SlashCommandItem(cmd, title, summary, isSkill, scope))
         }
         return out
+    }
+
+    // -------------------------------------------------------------------------
+    // Terminal RPC Connect-JSON encoders/decoders (Option 1 >20 MiB chunking)
+    // -------------------------------------------------------------------------
+
+    fun encodeCreateTerminalJson(
+        workspaceUri: String = "",
+        conversationId: String = "",
+        projectId: String = "",
+        splitFromTerminalId: String = "",
+        skipAdopt: Boolean = true
+    ): String {
+        return JSONObject().apply {
+            if (workspaceUri.isNotBlank()) put("workspaceUri", workspaceUri)
+            if (conversationId.isNotBlank()) put("conversationId", conversationId)
+            if (projectId.isNotBlank()) put("projectId", projectId)
+            if (splitFromTerminalId.isNotBlank()) put("splitFromTerminalId", splitFromTerminalId)
+            put("skipAdopt", skipAdopt)
+        }.toString()
+    }
+
+    fun decodeCreateTerminalResponseJson(jsonStr: String): TerminalInfo {
+        val root = JSONObject(jsonStr)
+        val obj = root.optJSONObject("terminal") ?: root
+        val info = parseTerminalInfo(obj)
+        if (info.terminalId.isBlank()) {
+            throw IllegalStateException("CreateTerminal response missing terminal_id")
+        }
+        return info
+    }
+
+    fun encodeSendTerminalInputJson(
+        terminalId: String,
+        inputBytes: ByteArray,
+        inputStreamId: String,
+        inputOffset: Long = 0L
+    ): String {
+        require(terminalId.isNotBlank()) { "terminalId is required" }
+        require(inputStreamId.isNotBlank()) { "inputStreamId is required" }
+        return JSONObject().apply {
+            put("terminalId", terminalId)
+            put("input", WireCodec.b64Encode(inputBytes))
+            put("inputStreamId", inputStreamId)
+            put("inputOffset", inputOffset)
+        }.toString()
+    }
+
+    fun decodeSendTerminalInputResponseJson(jsonStr: String): Long {
+        val root = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return 0L
+        return root.optString("ackedOffset", "").toLongOrNull()
+            ?: root.optString("acked_offset", "").toLongOrNull()
+            ?: root.optLong("ackedOffset", root.optLong("acked_offset", 0L))
+    }
+
+    fun encodeCloseTerminalJson(terminalId: String, force: Boolean = true): String {
+        return JSONObject().apply {
+            put("terminalId", terminalId)
+            put("force", force)
+        }.toString()
+    }
+
+    fun encodeListTerminalsJson(
+        conversationId: String = "",
+        projectId: String = "",
+        workspaceUri: String = ""
+    ): String {
+        return JSONObject().apply {
+            if (conversationId.isNotBlank()) put("conversationId", conversationId)
+            if (projectId.isNotBlank()) put("projectId", projectId)
+            if (workspaceUri.isNotBlank()) put("workspaceUri", workspaceUri)
+        }.toString()
+    }
+
+    fun decodeListTerminalsResponseJson(jsonStr: String): List<TerminalInfo> {
+        val root = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return emptyList()
+        val arr = root.optJSONArray("terminals") ?: return emptyList()
+        val out = ArrayList<TerminalInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val info = parseTerminalInfo(obj)
+            if (info.terminalId.isNotBlank()) out.add(info)
+        }
+        return out
+    }
+
+    private fun parseTerminalInfo(obj: JSONObject): TerminalInfo {
+        val pid = obj.optString("pid", "").toLongOrNull() ?: obj.optLong("pid", 0L)
+        return TerminalInfo(
+            terminalId = obj.optString("terminalId", "").ifBlank { obj.optString("terminal_id", "") },
+            pid = pid,
+            title = obj.optString("title", ""),
+            conversationId = obj.optString("conversationId", "").ifBlank { obj.optString("conversation_id", "") },
+            projectId = obj.optString("projectId", "").ifBlank { obj.optString("project_id", "") },
+            cwd = obj.optString("cwd", ""),
+            splitGroupId = obj.optString("splitGroupId", "").ifBlank { obj.optString("split_group_id", "") },
+            workspaceUri = obj.optString("workspaceUri", "").ifBlank { obj.optString("workspace_uri", "") }
+        )
     }
 }

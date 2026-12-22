@@ -12,10 +12,12 @@ import com.agyclient.app.data.PromptAttachment
 import com.agyclient.app.data.RemoteFilePayload
 import com.agyclient.app.data.RemoteInstance
 import com.agyclient.app.data.SlashCommandItem
+import com.agyclient.app.data.TerminalInfo
 import com.agyclient.app.data.TransportKind
 import com.agyclient.app.data.UsageSnapshot
 import com.agyclient.app.data.WorkspaceFileItem
 import com.agyclient.app.diag.ConnectionLogStore
+import com.agyclient.app.diag.TerminalChunkTransfer
 import com.agyclient.app.proto.AntigravityProto
 import com.agyclient.app.proto.BoqJspbCodec
 import com.agyclient.app.proto.WireCodec
@@ -27,6 +29,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +42,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * High-level Connect-RPC client combining:
@@ -59,7 +64,7 @@ class AntigravityRpcClient(
     val networkGuard = AdaptiveNetworkGuard()
 
     @Volatile
-    var preferWebRtcP2p: Boolean = true
+    var preferWebRtcP2p: Boolean = false
 
     private val singleFlightMutex = Mutex()
     private val inflightTrajectories = HashMap<String, CompletableDeferred<List<CascadeSummary>>>()
@@ -931,7 +936,7 @@ class AntigravityRpcClient(
         val collected = LinkedHashMap<Int, CascadeStepItem>()
         val done = CompletableDeferred<Unit>()
         try {
-            withTimeoutOrNull<Unit>(14_000L) {
+            withTimeoutOrNull<Unit>(8_000L) {
                 coroutineScope {
                     var settleJob: Job? = null
                     val job = launch {
@@ -953,7 +958,7 @@ class AntigravityRpcClient(
                                     done.complete(Unit)
                                 } else if (collected.isNotEmpty() && settleJob == null) {
                                     settleJob = launch {
-                                        delay(250L)
+                                        delay(100L)
                                         done.complete(Unit)
                                     }
                                 }
@@ -975,6 +980,26 @@ class AntigravityRpcClient(
         }
         return getCascadeTrajectoryStepsProto(instanceUuid, cascadeId, "", effectiveStart)
             .filter { it.index in effectiveStart until endIndexExclusive }
+    }
+
+    suspend fun requestAgentStatePageUpdate(
+        instanceUuid: String,
+        conversationId: String,
+        subscriberId: String,
+        startIndex: Int,
+        endIndexExclusive: Int
+    ) {
+        val body = AntigravityProto.encodeRequestAgentStatePageUpdateJson(
+            conversationId = conversationId,
+            subscriberId = subscriberId,
+            startIndex = startIndex,
+            endIndexExclusive = endIndexExclusive
+        )
+        unaryJson(
+            instanceUuid = instanceUuid,
+            rpcPath = "/exa.language_server_pb.LanguageServerService/RequestAgentStatePageUpdate",
+            jsonBody = body
+        )
     }
 
     suspend fun startCascade(
@@ -1325,15 +1350,63 @@ class AntigravityRpcClient(
         }.getOrDefault(emptyList())
     }
 
-    suspend fun readRemoteFile(
+    data class RemoteFileMeta(
+        val uri: String,
+        val fileName: String,
+        val sizeBytes: Long
+    )
+
+    suspend fun statRemoteFileMeta(
         instanceUuid: String,
         cascadeId: String,
         rawPathOrUri: String,
         workspaceUri: String = ""
+    ): RemoteFileMeta? {
+        val uri = toDesktopFileUri(rawPathOrUri, workspaceUri)
+        if (hostCapabilities.isMethodUnsupported(instanceUuid, "StatUri")) return null
+        val t0 = System.currentTimeMillis()
+        return try {
+            val body = JSONObject().apply {
+                put("uri", uri)
+                if (cascadeId.isNotBlank()) put("conversationId", cascadeId)
+                put("userInitiated", true)
+                put("maxContentBytes", 0)
+            }.toString()
+            val raw = unaryJson(instanceUuid, "/exa.language_server_pb.LanguageServerService/StatUri", body)
+            val parsed = AntigravityProto.decodeStatUriResponseJson(raw, uri)
+            ConnectionLogStore.info(
+                "RPC",
+                "StatUri(meta) ok ${System.currentTimeMillis() - t0}ms size=${parsed.sizeBytes} ${parsed.fileName}"
+            )
+            RemoteFileMeta(
+                uri = parsed.uri,
+                fileName = parsed.fileName,
+                sizeBytes = parsed.sizeBytes
+            )
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            if (HostCapabilityRegistry.isMethodUnimplementedError(t)) {
+                hostCapabilities.recordMethodUnsupported(instanceUuid, "StatUri")
+            }
+            null
+        }
+    }
+
+    suspend fun readRemoteFile(
+        instanceUuid: String,
+        cascadeId: String,
+        rawPathOrUri: String,
+        workspaceUri: String = "",
+        expectedSizeBytes: Long = 0L,
+        onProgress: ((receivedBytes: Long, totalBytes: Long) -> Unit)? = null
     ): RemoteFilePayload {
         val uri = toDesktopFileUri(rawPathOrUri, workspaceUri)
         val t0 = System.currentTimeMillis()
-        if (!hostCapabilities.isMethodUnsupported(instanceUuid, "StatUri")) {
+        if (onProgress == null &&
+            expectedSizeBytes <= 8_388_608L &&
+            !hostCapabilities.isMethodUnsupported(instanceUuid, "StatUri")
+        ) {
             try {
                 val body = JSONObject().apply {
                     put("uri", uri)
@@ -1364,13 +1437,72 @@ class AntigravityRpcClient(
             if (cascadeId.isNotBlank()) put("conversationId", cascadeId)
             put("userInitiated", true)
         }.toString()
-        val rawRead = unaryJson(instanceUuid, "/exa.language_server_pb.LanguageServerService/ReadFile", readBody)
+        val rawRead = if (onProgress != null) {
+            unaryJsonWithProgress(
+                instanceUuid = instanceUuid,
+                rpcPath = "/exa.language_server_pb.LanguageServerService/ReadFile",
+                jsonBody = readBody,
+                expectedDecodedBytes = expectedSizeBytes,
+                onProgress = onProgress
+            )
+        } else {
+            unaryJson(instanceUuid, "/exa.language_server_pb.LanguageServerService/ReadFile", readBody)
+        }
         val payload = AntigravityProto.decodeReadFileResponseJson(rawRead, uri)
+        onProgress?.invoke(
+            payload.rawBytes.size.toLong(),
+            maxOf(expectedSizeBytes, payload.rawBytes.size.toLong())
+        )
         ConnectionLogStore.info(
             "RPC",
             "ReadFile ok ${System.currentTimeMillis() - t0}ms bytes=${payload.rawBytes.size} ${payload.fileName}"
         )
         return payload
+    }
+
+    private suspend fun unaryJsonWithProgress(
+        instanceUuid: String,
+        rpcPath: String,
+        jsonBody: String,
+        expectedDecodedBytes: Long,
+        onProgress: (receivedBytes: Long, totalBytes: Long) -> Unit
+    ): String {
+        val bytes = jsonBody.toByteArray(Charsets.UTF_8)
+        val headers = mapOf(
+            "x-is-streaming" to "false",
+            "content-type" to "application/json",
+            "connect-protocol-version" to "1",
+            "accept-encoding" to "gzip",
+            "x-jetski-remote-control-user-agent" to "PocketAntigravity-Android/2.0"
+        )
+        if (preferWebRtcP2p && meshClient.isMeshReady.value) {
+            try {
+                onProgress(0L, expectedDecodedBytes)
+                val res = meshClient.proxyCommand(instanceUuid, rpcPath, bytes, headers, timeoutMs = 90_000L)
+                _activeTransport.value = TransportKind.WEBRTC_MESH
+                val out = String(WireCodec.decompressGzipIfNeeded(res.payload), Charsets.UTF_8)
+                onProgress(expectedDecodedBytes.coerceAtLeast(1L), expectedDecodedBytes.coerceAtLeast(1L))
+                return out
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: BoqApiClient.BoqRpcException) {
+                throw e
+            } catch (e: Exception) {
+                meshClient.markStaleAndTeardown("download error: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+        val res = boqApi.proxyCommandWithProgress(instanceUuid, rpcPath, bytes, headers) { wireRead, wireTotal ->
+            if (wireTotal > 0L) {
+                onProgress(wireRead, wireTotal)
+            } else if (expectedDecodedBytes > 0L) {
+                val estDecoded = (wireRead * 3L / 4L).coerceAtMost((expectedDecodedBytes * 99L) / 100L)
+                onProgress(estDecoded, expectedDecodedBytes)
+            } else {
+                onProgress(wireRead, 0L)
+            }
+        }
+        _activeTransport.value = TransportKind.HTTP2_RELAY
+        return String(WireCodec.decompressGzipIfNeeded(res.payload), Charsets.UTF_8)
     }
 
     private fun toDesktopFileUri(rawPathOrUri: String, workspaceUri: String): String {
@@ -1498,6 +1630,241 @@ class AntigravityRpcClient(
             trimmed.startsWith("/") -> "file://$trimmed"
             trimmed.length > 2 && trimmed[1] == ':' -> "file:///${trimmed.replace('\\', '/')}"
             else -> trimmed
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Terminal RPCs & Boq Gateway Probe (Option 1 >20 MiB Chunked Download)
+    // -------------------------------------------------------------------------
+
+    data class TerminalProbeResult(
+        val ok: Boolean,
+        val stage: String,
+        val elapsedMs: Long,
+        val shellKind: TerminalChunkTransfer.ShellKind? = null,
+        val detail: String = "",
+        val gatewayBlocked: Boolean = false
+    )
+
+    suspend fun createTerminal(
+        instanceUuid: String,
+        workspaceUri: String = "",
+        conversationId: String = "",
+        projectId: String = "",
+        splitFromTerminalId: String = "",
+        skipAdopt: Boolean = true
+    ): TerminalInfo {
+        val body = AntigravityProto.encodeCreateTerminalJson(
+            workspaceUri = workspaceUri,
+            conversationId = conversationId,
+            projectId = projectId,
+            splitFromTerminalId = splitFromTerminalId,
+            skipAdopt = skipAdopt
+        )
+        val raw = unaryJson(
+            instanceUuid,
+            "/exa.language_server_pb.LanguageServerService/CreateTerminal",
+            body
+        )
+        return AntigravityProto.decodeCreateTerminalResponseJson(raw)
+    }
+
+    suspend fun sendTerminalInput(
+        instanceUuid: String,
+        terminalId: String,
+        inputBytes: ByteArray,
+        inputStreamId: String,
+        inputOffset: Long = 0L
+    ): Long {
+        val body = AntigravityProto.encodeSendTerminalInputJson(
+            terminalId = terminalId,
+            inputBytes = inputBytes,
+            inputStreamId = inputStreamId,
+            inputOffset = inputOffset
+        )
+        val raw = unaryJson(
+            instanceUuid,
+            "/exa.language_server_pb.LanguageServerService/SendTerminalInput",
+            body
+        )
+        return AntigravityProto.decodeSendTerminalInputResponseJson(raw)
+    }
+
+    suspend fun sendTerminalCommand(
+        instanceUuid: String,
+        terminalId: String,
+        command: String,
+        inputStreamId: String,
+        initialOffset: Long = 0L,
+        maxSliceBytes: Int = 512
+    ): Long {
+        val bytes = command.toByteArray(Charsets.UTF_8)
+        var offset = initialOffset
+        var idx = 0
+        while (idx < bytes.size) {
+            val end = (idx + maxSliceBytes).coerceAtMost(bytes.size)
+            val slice = bytes.copyOfRange(idx, end)
+            val ack = sendTerminalInput(instanceUuid, terminalId, slice, inputStreamId, offset)
+            val nextExpected = offset + slice.size
+            offset = if (ack >= nextExpected) ack else nextExpected
+            idx = end
+        }
+        return offset
+    }
+
+    suspend fun closeTerminal(
+        instanceUuid: String,
+        terminalId: String,
+        force: Boolean = true
+    ) {
+        val body = AntigravityProto.encodeCloseTerminalJson(terminalId = terminalId, force = force)
+        unaryJson(
+            instanceUuid,
+            "/exa.language_server_pb.LanguageServerService/CloseTerminal",
+            body
+        )
+    }
+
+    suspend fun listTerminals(
+        instanceUuid: String,
+        conversationId: String = "",
+        projectId: String = "",
+        workspaceUri: String = ""
+    ): List<TerminalInfo> {
+        val body = AntigravityProto.encodeListTerminalsJson(conversationId, projectId, workspaceUri)
+        val raw = unaryJson(
+            instanceUuid,
+            "/exa.language_server_pb.LanguageServerService/ListTerminals",
+            body
+        )
+        return AntigravityProto.decodeListTerminalsResponseJson(raw)
+    }
+
+    suspend fun probeTerminalChannel(
+        instanceUuid: String,
+        conversationId: String = "",
+        workspaceUri: String = "",
+        pollTimeoutMs: Long = 15_000L,
+        pollIntervalMs: Long = 500L
+    ): TerminalProbeResult {
+        val t0 = System.currentTimeMillis()
+        // Clear cached negative capability so user-initiated probes always test live gateway behavior
+        listOf("CreateTerminal", "SendTerminalInput", "CloseTerminal", "ListTerminals").forEach {
+            hostCapabilities.clearMethodUnsupported(instanceUuid, it)
+        }
+        var terminalId: String? = null
+        var shellKind: TerminalChunkTransfer.ShellKind? = null
+        var tempDirPath: String? = null
+        val streamId = "agy-probe-${UUID.randomUUID().toString().take(8)}"
+        var cmdOffset = 0L
+        val stageRef = java.util.concurrent.atomic.AtomicReference("CreateTerminal")
+        ConnectionLogStore.info("TERMINAL", "Probe start uuid=${instanceUuid.take(12)}")
+        return try {
+            val term = createTerminal(
+                instanceUuid = instanceUuid,
+                workspaceUri = workspaceUri,
+                conversationId = conversationId,
+                skipAdopt = true
+            )
+            terminalId = term.terminalId
+            shellKind = TerminalChunkTransfer.detectShellKind(term.title, term.cwd, workspaceUri)
+            ConnectionLogStore.info(
+                "TERMINAL",
+                "CreateTerminal ok id=${term.terminalId.take(12)} title='${term.title}' cwd='${term.cwd}' shell=$shellKind"
+            )
+
+            stageRef.set("SendTerminalInput")
+            val token = UUID.randomUUID().toString().replace("-", "").take(10)
+            val probeDir = TerminalChunkTransfer.buildTempDirPath(
+                sourceFilePath = workspaceUri,
+                cwd = term.cwd,
+                shellKind = shellKind,
+                token = "probe$token"
+            )
+            tempDirPath = probeDir
+            val expectedContent = "agy-probe-$token"
+            val writeCmd = TerminalChunkTransfer.buildProbeWriteCommand(shellKind, probeDir, expectedContent)
+            // Brief settle for newly spawned shell PTY prompt
+            delay(400L)
+            cmdOffset = sendTerminalCommand(instanceUuid, term.terminalId, writeCmd, streamId, cmdOffset)
+            ConnectionLogStore.info("TERMINAL", "SendTerminalInput ok ackOffset=$cmdOffset dir=$probeDir")
+
+            stageRef.set("VerifyProbeFile")
+            val probeFileUri = TerminalChunkTransfer.toDesktopFileUri(
+                TerminalChunkTransfer.joinChildPath(probeDir, TerminalChunkTransfer.PROBE_FILE_NAME, shellKind)
+            )
+            val deadline = System.currentTimeMillis() + pollTimeoutMs
+            var verified = false
+            var lastErr: String? = null
+            while (System.currentTimeMillis() < deadline) {
+                val meta = statRemoteFileMeta(instanceUuid, conversationId, probeFileUri, workspaceUri)
+                if (meta != null && meta.sizeBytes > 0L) {
+                    val payload = runCatching {
+                        readRemoteFile(instanceUuid, conversationId, probeFileUri, workspaceUri, meta.sizeBytes)
+                    }.onFailure { lastErr = it.message }.getOrNull()
+                    val text = payload?.rawBytes?.let { String(it, Charsets.UTF_8).trim() }.orEmpty()
+                    if (text == expectedContent) {
+                        verified = true
+                        break
+                    }
+                    lastErr = "content mismatch (len=${text.length})"
+                }
+                delay(pollIntervalMs)
+            }
+            val elapsed = System.currentTimeMillis() - t0
+            if (verified) {
+                ConnectionLogStore.info("TERMINAL", "Probe SUCCESS in ${elapsed}ms shell=$shellKind")
+                TerminalProbeResult(
+                    ok = true,
+                    stage = "OK",
+                    elapsedMs = elapsed,
+                    shellKind = shellKind,
+                    detail = "CreateTerminal + SendTerminalInput + ReadFile verified (${elapsed}ms, $shellKind)"
+                )
+            } else {
+                val detail = "Probe file not observed within ${pollTimeoutMs}ms (${lastErr ?: "no file"})"
+                ConnectionLogStore.warn("TERMINAL", "Probe TIMEOUT ${stageRef.get()}: $detail")
+                TerminalProbeResult(
+                    ok = false,
+                    stage = stageRef.get(),
+                    elapsedMs = elapsed,
+                    shellKind = shellKind,
+                    detail = detail
+                )
+            }
+        } catch (c: CancellationException) {
+            throw c
+        } catch (t: Throwable) {
+            val elapsed = System.currentTimeMillis() - t0
+            val blocked = isTerminalGatewayBlockedError(t)
+            val detail = "${t.javaClass.simpleName}: ${t.message}"
+            val failedStage = stageRef.get()
+            ConnectionLogStore.error("TERMINAL", "Probe FAILED at $failedStage (blocked=$blocked, ${elapsed}ms): $detail")
+            TerminalProbeResult(
+                ok = false,
+                stage = failedStage,
+                elapsedMs = elapsed,
+                shellKind = shellKind,
+                detail = detail,
+                gatewayBlocked = blocked
+            )
+        } finally {
+            withContext(NonCancellable) {
+                val tid = terminalId
+                val sk = shellKind
+                val dir = tempDirPath
+                if (tid != null && sk != null && dir != null) {
+                    runCatching {
+                        val cleanup = TerminalChunkTransfer.buildCleanupCommand(sk, dir)
+                        sendTerminalCommand(instanceUuid, tid, cleanup, streamId, cmdOffset)
+                        delay(200L)
+                    }
+                }
+                if (tid != null) {
+                    runCatching { closeTerminal(instanceUuid, tid, force = true) }
+                        .onFailure { ConnectionLogStore.warn("TERMINAL", "CloseTerminal failed: ${it.message}") }
+                }
+            }
         }
     }
 
@@ -1688,8 +2055,32 @@ class AntigravityRpcClient(
             if (preferWebRtcP2p && meshClient.isMeshReady.value) {
                 try {
                     _activeTransport.value = TransportKind.WEBRTC_MESH
-                    meshClient.streamProxyCommand(instanceUuid, rpcPath, reqBytes, headers, chunkHandler)
-                    return
+                    val sawFirstMeshChunk = AtomicBoolean(false)
+                    val ttfbTimedOut = AtomicBoolean(false)
+                    coroutineScope {
+                        lateinit var meshJob: Job
+                        val ttfbGuard = launch {
+                            delay(4_000L)
+                            if (!sawFirstMeshChunk.get()) {
+                                ttfbTimedOut.set(true)
+                                meshClient.markStaleAndTeardown("mesh stream TTFB > 4000ms")
+                                meshJob.cancel()
+                            }
+                        }
+                        meshJob = launch {
+                            meshClient.streamProxyCommand(instanceUuid, rpcPath, reqBytes, headers) { resp ->
+                                if (sawFirstMeshChunk.compareAndSet(false, true)) {
+                                    ttfbGuard.cancel()
+                                }
+                                chunkHandler(resp)
+                            }
+                        }
+                        meshJob.join()
+                        ttfbGuard.cancel()
+                    }
+                    if (!ttfbTimedOut.get()) {
+                        return
+                    }
                 } catch (t: kotlinx.coroutines.TimeoutCancellationException) {
                     meshClient.markStaleAndTeardown("stream timeout: ${t.message}")
                 } catch (c: CancellationException) {
@@ -1816,6 +2207,32 @@ class AntigravityRpcClient(
                 }
                 val msg = cur.message?.lowercase().orEmpty()
                 if (msg.contains("not found") || msg.contains("not_found") || msg.contains("404")) {
+                    return true
+                }
+                cur = cur.cause
+            }
+            return false
+        }
+
+        fun isTerminalGatewayBlockedError(t: Throwable?): Boolean {
+            var cur: Throwable? = t
+            while (cur != null) {
+                if (cur is BoqApiClient.BoqRpcException) {
+                    if (cur.httpStatus in listOf(403, 404, 405, 501) ||
+                        cur.canonicalCode in listOf(5, 7, 12)
+                    ) {
+                        return true
+                    }
+                }
+                if (HostCapabilityRegistry.isMethodUnimplementedError(cur)) return true
+                val msg = cur.message?.lowercase().orEmpty()
+                if (msg.contains("permission_denied") ||
+                    msg.contains("permission denied") ||
+                    msg.contains("forbidden") ||
+                    msg.contains("blocked") ||
+                    msg.contains("not allowed") ||
+                    msg.contains("403")
+                ) {
                     return true
                 }
                 cur = cur.cause

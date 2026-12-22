@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.agyclient.app.data.ActiveDownloadState
 import com.agyclient.app.data.ArtifactItem
 import com.agyclient.app.data.ArtifactPreviewState
 import com.agyclient.app.i18n.LocalAppStrings
@@ -97,6 +98,8 @@ fun ArtifactBrowserSheet(
     artifacts: List<ArtifactItem>,
     isLoading: Boolean,
     statusMessage: String?,
+    activeDownload: ActiveDownloadState? = null,
+    onCancelDownload: () -> Unit = {},
     onRefresh: () -> Unit,
     onPreview: (ArtifactItem) -> Unit,
     onDownload: (ArtifactItem) -> Unit,
@@ -142,6 +145,67 @@ fun ArtifactBrowserSheet(
 
             if (isLoading) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(2.dp), color = AgyPrimary)
+            }
+
+            if (activeDownload != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(AgySurface)
+                        .border(1.dp, AgyPrimary.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "${s.downloadingLabel}: ${activeDownload.fileName}",
+                            color = AgyText,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = s.cancel,
+                            color = AgyRed,
+                            fontSize = 11.5.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onCancelDownload() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    val p = activeDownload.progress
+                    if (p != null) {
+                        LinearProgressIndicator(
+                            progress = p.coerceIn(0f, 1f),
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                            color = AgyGreen,
+                            trackColor = AgyBorder
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                            color = AgyPrimary,
+                            trackColor = AgyBorder
+                        )
+                    }
+                    val metaText = when {
+                        activeDownload.stageLabel.isNotBlank() -> activeDownload.stageLabel
+                        activeDownload.totalBytes > 0L -> {
+                            val pct = ((activeDownload.receivedBytes * 100L) / activeDownload.totalBytes).coerceIn(0L, 100L)
+                            "${formatByteSize(activeDownload.receivedBytes)} / ${formatByteSize(activeDownload.totalBytes)} ($pct%)"
+                        }
+                        else -> formatByteSize(activeDownload.receivedBytes)
+                    }
+                    Text(text = metaText, color = AgyMuted, fontSize = 11.sp)
+                }
             }
 
             if (!statusMessage.isNullOrBlank()) {
@@ -330,6 +394,9 @@ fun ArtifactPreviewDialog(
     state: ArtifactPreviewState,
     onRetry: () -> Unit,
     onDownloadToDevice: () -> Unit,
+    onStartDeferredDownload: () -> Unit = {},
+    onAskAgentToSplit: () -> Unit = {},
+    onCancelDownload: () -> Unit = {},
     onSaveAs: () -> Unit,
     onShare: () -> Unit,
     onOpenExternal: () -> Unit,
@@ -408,6 +475,8 @@ fun ArtifactPreviewDialog(
             },
             bottomBar = {
                 val hasData = (state.rawBytes?.isNotEmpty() == true) || state.textContent != null
+                val hasLocalFile = state.hasLocalFile
+                val canActOnFile = hasData || hasLocalFile
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -422,27 +491,59 @@ fun ArtifactPreviewDialog(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = onDownloadToDevice,
-                            enabled = hasData && !state.isLoading,
-                            colors = ButtonDefaults.buttonColors(containerColor = AgyGreen, contentColor = AgyBg)
+                            onClick = {
+                                when {
+                                    state.isDownloading -> onCancelDownload()
+                                    hasLocalFile && !hasData -> onOpenExternal()
+                                    hasData -> onDownloadToDevice()
+                                    state.exceedsServerLimit && state.terminalGatewayBlocked -> onAskAgentToSplit()
+                                    state.deferredBinaryDownload -> onStartDeferredDownload()
+                                }
+                            },
+                            enabled = when {
+                                state.isDownloading -> true
+                                hasLocalFile && !hasData -> !state.isLoading
+                                hasData -> !state.isLoading
+                                state.deferredBinaryDownload -> !state.isLoading
+                                else -> false
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = when {
+                                    state.isDownloading -> AgyRed
+                                    state.exceedsServerLimit && state.terminalGatewayBlocked && !hasLocalFile -> AgyAmber
+                                    else -> AgyGreen
+                                },
+                                contentColor = AgyBg
+                            )
                         ) {
-                            Text(s.downloadToPhone, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = when {
+                                    state.isDownloading -> s.cancel
+                                    hasLocalFile && !hasData -> s.openExternal
+                                    hasData -> s.saveToPhone
+                                    state.exceedsServerLimit && state.terminalGatewayBlocked -> s.askAgentSplitBtn
+                                    state.exceedsServerLimit -> s.chunkedDownloadBtn
+                                    else -> s.downloadToPhone
+                                },
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                         OutlinedButton(
                             onClick = onSaveAs,
-                            enabled = hasData && !state.isLoading
+                            enabled = canActOnFile && !state.isLoading && !state.isDownloading
                         ) {
                             Text(s.saveAsLabel, color = AgyText, fontSize = 12.sp)
                         }
                         OutlinedButton(
                             onClick = onShare,
-                            enabled = hasData && !state.isLoading
+                            enabled = canActOnFile && !state.isLoading && !state.isDownloading
                         ) {
                             Text(s.share, color = AgyPrimary, fontSize = 12.sp)
                         }
                         OutlinedButton(
                             onClick = onOpenExternal,
-                            enabled = hasData && !state.isLoading
+                            enabled = canActOnFile && !state.isLoading && !state.isDownloading
                         ) {
                             Text(s.openExternal, color = AgyText, fontSize = 12.sp)
                         }
@@ -458,12 +559,156 @@ fun ArtifactPreviewDialog(
                 when {
                     state.isLoading -> {
                         Column(
-                            modifier = Modifier.align(Alignment.Center),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .fillMaxWidth(0.78f),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            CircularProgressIndicator(color = AgyPrimary)
-                            Text(s.loadingArtifactContent, color = AgyMuted, fontSize = 13.sp)
+                            val prog = state.downloadProgress
+                            if (!state.isCheckingMeta && prog != null) {
+                                LinearProgressIndicator(
+                                    progress = prog.coerceIn(0f, 1f),
+                                    modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                    color = AgyPrimary,
+                                    trackColor = AgyBorder
+                                )
+                            } else {
+                                CircularProgressIndicator(color = AgyPrimary)
+                            }
+                            Text(
+                                text = if (state.isCheckingMeta) {
+                                    if (s.isEn) "Checking file metadata..." else "正在检查文件信息..."
+                                } else {
+                                    s.loadingArtifactContent
+                                },
+                                color = AgyMuted,
+                                fontSize = 13.sp
+                            )
+                            if (!state.isCheckingMeta && (state.downloadedBytes > 0L || state.sizeBytes > 0L)) {
+                                val detail = if (state.sizeBytes > 0L) {
+                                    val pct = ((state.downloadedBytes * 100L) / state.sizeBytes).coerceIn(0L, 100L)
+                                    "${formatByteSize(state.downloadedBytes)} / ${formatByteSize(state.sizeBytes)} ($pct%)"
+                                } else {
+                                    formatByteSize(state.downloadedBytes)
+                                }
+                                Text(text = detail, color = AgyCyan, fontSize = 11.5.sp)
+                            }
+                        }
+                    }
+
+                    state.deferredBinaryDownload && state.rawBytes == null && state.textContent == null -> {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .fillMaxWidth(0.84f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(AgySurface)
+                                .border(1.dp, if (state.exceedsServerLimit) AgyRed.copy(alpha = 0.5f) else AgyBorder, RoundedCornerShape(14.dp))
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Description,
+                                contentDescription = null,
+                                tint = when {
+                                    state.hasLocalFile -> AgyGreen
+                                    state.exceedsServerLimit -> AgyRed
+                                    else -> AgyAmber
+                                },
+                                modifier = Modifier.size(38.dp)
+                            )
+                            Text(
+                                text = state.title,
+                                color = AgyText,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val sizeLabel = if (state.sizeBytes > 0L) {
+                                "${formatByteSize(state.sizeBytes)} · ${state.mimeType}"
+                            } else {
+                                state.mimeType
+                            }
+                            Text(text = sizeLabel, color = AgyMuted, fontSize = 12.sp)
+                            Text(
+                                text = when {
+                                    state.hasLocalFile ->
+                                        if (s.isEn) "Downloaded locally:\n${state.savedLocalPath}\nUse buttons below to open, share, or save elsewhere."
+                                        else "已下载到本地：\n${state.savedLocalPath}\n可直接外部打开、分享或另存为其他位置。"
+                                    state.exceedsServerLimit -> s.serverLimit20MbNotice
+                                    else -> s.deferredBinaryNotice
+                                },
+                                color = when {
+                                    state.hasLocalFile -> AgyGreen
+                                    state.exceedsServerLimit -> AgyRed
+                                    else -> AgyBodyText
+                                },
+                                fontSize = 12.5.sp
+                            )
+                            if (!state.error.isNullOrBlank()) {
+                                Text(text = state.error, color = AgyRed, fontSize = 12.sp)
+                            }
+                            if (state.isDownloading) {
+                                val prog = state.downloadProgress
+                                if (prog != null) {
+                                    LinearProgressIndicator(
+                                        progress = prog.coerceIn(0f, 1f),
+                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                        color = AgyGreen,
+                                        trackColor = AgyBorder
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                                        color = AgyPrimary,
+                                        trackColor = AgyBorder
+                                    )
+                                }
+                                val detail = when {
+                                    state.downloadStageLabel.isNotBlank() -> state.downloadStageLabel
+                                    state.sizeBytes > 0L -> {
+                                        val pct = ((state.downloadedBytes * 100L) / state.sizeBytes).coerceIn(0L, 100L)
+                                        "${s.downloadingLabel}: ${formatByteSize(state.downloadedBytes)} / ${formatByteSize(state.sizeBytes)} ($pct%)"
+                                    }
+                                    else -> "${s.downloadingLabel}: ${formatByteSize(state.downloadedBytes)}"
+                                }
+                                Text(text = detail, color = AgyCyan, fontSize = 12.sp)
+                            } else if (state.hasLocalFile) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = onOpenExternal,
+                                        colors = ButtonDefaults.buttonColors(containerColor = AgyGreen, contentColor = AgyBg)
+                                    ) {
+                                        Text(s.openExternal, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    OutlinedButton(onClick = onStartDeferredDownload) {
+                                        Text(
+                                            if (s.isEn) "Re-download" else "重新下载",
+                                            color = AgyText
+                                        )
+                                    }
+                                }
+                            } else if (state.exceedsServerLimit && state.terminalGatewayBlocked) {
+                                Button(
+                                    onClick = onAskAgentToSplit,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgyAmber, contentColor = AgyBg)
+                                ) {
+                                    Text(s.askAgentSplitBtn, fontWeight = FontWeight.SemiBold)
+                                }
+                            } else {
+                                Button(
+                                    onClick = onStartDeferredDownload,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AgyGreen, contentColor = AgyBg)
+                                ) {
+                                    Text(
+                                        if (state.exceedsServerLimit) s.chunkedDownloadBtn else s.downloadToPhone,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
 

@@ -50,7 +50,8 @@ import java.util.concurrent.TimeUnit
 class GoogleAuthManager(
     private val context: Context,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .dns(com.agyclient.app.remote.BoqApiClient.Ipv4OnlyDns)
+        .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 ) {

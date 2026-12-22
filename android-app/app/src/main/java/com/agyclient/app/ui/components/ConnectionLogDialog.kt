@@ -62,6 +62,8 @@ import java.util.Locale
 fun ConnectionLogDialog(
     entries: List<ConnectionLogEntry>,
     summaryHeader: String,
+    isProbingTerminal: Boolean = false,
+    onProbeTerminal: (() -> Unit)? = null,
     onBuildExportText: () -> String,
     onSaveToFile: (String) -> Unit,
     onShareText: (String) -> Unit,
@@ -173,6 +175,18 @@ fun ConnectionLogDialog(
                     }
                     OutlinedButton(onClick = { onShareText(onBuildExportText()) }) {
                         Text(s.logsShareExport, color = AgyText, fontSize = 12.sp)
+                    }
+                    if (onProbeTerminal != null) {
+                        OutlinedButton(
+                            onClick = onProbeTerminal,
+                            enabled = !isProbingTerminal
+                        ) {
+                            Text(
+                                text = if (isProbingTerminal) s.probingTerminalLabel else s.probeTerminalBtn,
+                                color = AgyAmber,
+                                fontSize = 12.sp
+                            )
+                        }
                     }
                 }
             }
