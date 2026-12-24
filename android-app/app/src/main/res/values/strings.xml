@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PocketAntigravity</string>
+    <string name="ask_antigravity_action">Ask Antigravity</string>
+    <string name="tile_new_run">New Agy Task</string>
+    <string name="tile_voice_run">Voice Agy Task</string>
 </resources>

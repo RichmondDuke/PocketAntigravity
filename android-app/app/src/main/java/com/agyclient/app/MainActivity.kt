@@ -4,6 +4,7 @@ import android.Manifest
 import android.accounts.Account
 import android.accounts.AccountManager
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -38,16 +40,23 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
+import com.agyclient.app.data.AuthMode
 import com.agyclient.app.data.RemoteHostRepository
 import com.agyclient.app.diag.ArtifactDownloader
+import com.agyclient.app.diag.ConnectionLogStore
 import com.agyclient.app.i18n.AppI18n
 import com.agyclient.app.i18n.LocalAppStrings
 import com.agyclient.app.ui.MainViewModel
 import com.agyclient.app.ui.components.ConnectionLogDialog
+import com.agyclient.app.ui.components.ProvideAgyTextToolbar
+import com.agyclient.app.ui.components.VoiceInputSheet
+import com.agyclient.app.ui.components.formatQuotedSelection
 import com.agyclient.app.ui.screens.ArtifactBrowserSheet
 import com.agyclient.app.ui.screens.ArtifactPreviewDialog
 import com.agyclient.app.ui.screens.HomeScreen
 import com.agyclient.app.ui.screens.QrScannerScreen
+import com.agyclient.app.ui.screens.RemoteTerminalDialog
+import com.agyclient.app.ui.screens.SandboxPreviewDialog
 import com.agyclient.app.ui.screens.SettingsScreen
 import com.agyclient.app.ui.screens.TurnDiffScreen
 import com.agyclient.app.ui.screens.WorkspaceScreen
@@ -87,8 +96,20 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appSettings by viewModel.appSettings.collectAsState()
             val appStrings by AppI18n.stringsFlow.collectAsState()
+            val handleQuoteText: (String) -> Unit = { selected ->
+                val quoted = formatQuotedSelection(selected)
+                if (quoted.isNotEmpty()) {
+                    viewModel.stageIncomingShare(quoted, emptyList())
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (appStrings.isEn) "Quoted into composer" else "已引用到输入框",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
             CompositionLocalProvider(LocalAppStrings provides appStrings) {
                 AgyClientTheme {
+                ProvideAgyTextToolbar(onQuoteText = handleQuoteText) {
                 var lastCrashReport by remember { mutableStateOf(CrashReporter.readLastCrash(this@MainActivity)) }
                 val authSession by viewModel.authSession.collectAsState()
                 val savedAccounts by viewModel.savedAccounts.collectAsState()
@@ -138,6 +159,10 @@ class MainActivity : ComponentActivity() {
                 val isGitBusy by viewModel.isGitBusy.collectAsState()
                 val connectionLogs by viewModel.connectionLogs.collectAsState()
                 val isProbingTerminal by viewModel.isProbingTerminal.collectAsState()
+                val remoteTerminalState by viewModel.remoteTerminalState.collectAsState()
+                val sandboxPreviewState by viewModel.sandboxPreviewState.collectAsState()
+                val permissionPreset by viewModel.permissionPreset.collectAsState()
+                val pendingVoicePromptTrigger by viewModel.pendingVoicePromptTrigger.collectAsState()
                 val artifacts by viewModel.artifacts.collectAsState()
                 val isLoadingArtifacts by viewModel.isLoadingArtifacts.collectAsState()
                 val artifactStatusMessage by viewModel.artifactStatusMessage.collectAsState()
@@ -151,7 +176,161 @@ class MainActivity : ComponentActivity() {
                 var showSettingsScreen by remember { mutableStateOf(false) }
                 var showDiffScreen by remember { mutableStateOf(false) }
                 var showArtifactsSheet by remember { mutableStateOf(false) }
+                var showRemoteTerminal by remember { mutableStateOf(false) }
+                var showSandboxPreview by remember { mutableStateOf(false) }
                 var showConnectionLogs by remember { mutableStateOf(false) }
+                var showVoiceSheet by remember { mutableStateOf(false) }
+                var pendingOpenApkIntent by remember { mutableStateOf<Intent?>(null) }
+                var pendingOpenApkMeta by remember { mutableStateOf<Triple<Uri?, String, String>?>(null) }
+
+                fun startExternalViewIntent(
+                    intent: Intent,
+                    isApk: Boolean,
+                    fallbackLocalUri: Uri?,
+                    fileName: String,
+                    mimeType: String
+                ) {
+                    try {
+                        startActivity(intent)
+                    } catch (_: ActivityNotFoundException) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (appStrings.isEn) "No app found to open this file type" else "未找到可打开此类型文件的应用",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } catch (secErr: SecurityException) {
+                        ConnectionLogStore.warn("OPEN", "SecurityException opening $fileName (apk=$isApk): ${secErr.message}")
+                        if (fallbackLocalUri != null) {
+                            runCatching {
+                                val fpIntent = ArtifactDownloader.copyLocalUriToFileProviderIntent(
+                                    context = this@MainActivity,
+                                    localUri = fallbackLocalUri,
+                                    fileName = fileName,
+                                    mimeType = mimeType
+                                )
+                                startActivity(fpIntent)
+                            }.onFailure { fpErr ->
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "${if (appStrings.isEn) "Permission denied" else "没有打开或安装权限"}: ${fpErr.message ?: secErr.message}",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "${if (appStrings.isEn) "Permission denied" else "没有打开或安装权限"}: ${secErr.message}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } catch (err: Exception) {
+                        ConnectionLogStore.warn("OPEN", "Failed opening $fileName: ${err.message}")
+                        Toast.makeText(
+                            this@MainActivity,
+                            "${if (appStrings.isEn) "Open failed" else "打开失败"}: ${err.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+
+                val installUnknownSourcesLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult()
+                ) {
+                    val pendingIntent = pendingOpenApkIntent
+                    val savedMeta = viewModel.consumePendingApkOpen()
+                    val fallbackMeta = pendingOpenApkMeta
+                    pendingOpenApkIntent = null
+                    pendingOpenApkMeta = null
+                    val uriStr = savedMeta?.localUriString ?: fallbackMeta?.first?.toString()
+                    val fileName = savedMeta?.fileName ?: fallbackMeta?.second
+                    val mimeType = savedMeta?.mimeType ?: fallbackMeta?.third
+                    val reconstructedUri = uriStr?.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                    val intentToLaunch = pendingIntent ?: if (reconstructedUri != null && !fileName.isNullOrBlank() && !mimeType.isNullOrBlank()) {
+                        ArtifactDownloader.createShareOrOpenIntentFromUri(
+                            context = this@MainActivity,
+                            localUri = reconstructedUri,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            openView = true
+                        )
+                    } else null
+                    if (intentToLaunch != null && !fileName.isNullOrBlank() && !mimeType.isNullOrBlank()) {
+                        val canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                            packageManager.canRequestPackageInstalls()
+                        if (canInstall) {
+                            startExternalViewIntent(
+                                intent = intentToLaunch,
+                                isApk = true,
+                                fallbackLocalUri = reconstructedUri,
+                                fileName = fileName,
+                                mimeType = mimeType
+                            )
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                if (appStrings.isEn) "Install unknown apps permission was not granted" else "未授予安装未知应用权限，无法安装 APK",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+
+                val voiceInputLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.StartActivityForResult()
+                ) { result ->
+                    if (result.resultCode == Activity.RESULT_OK) {
+                        val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                        val spoken = matches?.firstOrNull()?.trim().orEmpty()
+                        if (spoken.isNotEmpty()) {
+                            viewModel.stageIncomingShare(spoken, emptyList())
+                        }
+                    }
+                }
+
+                val launchSystemVoiceFallback: () -> Unit = {
+                    val speechIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(RecognizerIntent.EXTRA_PROMPT, appStrings.voiceInputLabel)
+                    }
+                    runCatching { voiceInputLauncher.launch(speechIntent) }.onFailure {
+                        Toast.makeText(this@MainActivity, appStrings.voiceUnavailable, Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                val recordAudioPermLauncher = rememberLauncherForActivityResult(
+                    ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (granted) {
+                        showVoiceSheet = true
+                    } else {
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (appStrings.isEn) "Microphone permission is required for voice input" else "需要麦克风权限才能使用语音输入",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+
+                val triggerVoiceInput: () -> Unit = {
+                    if (ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        showVoiceSheet = true
+                    } else {
+                        runCatching { recordAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO) }.onFailure {
+                            launchSystemVoiceFallback()
+                        }
+                    }
+                }
+
+                LaunchedEffect(pendingVoicePromptTrigger) {
+                    if (pendingVoicePromptTrigger) {
+                        viewModel.consumeVoicePromptTrigger()
+                        triggerVoiceInput()
+                    }
+                }
                 var pendingExportLogText by remember { mutableStateOf<String?>(null) }
                 var pendingSaveBytes by remember { mutableStateOf<ByteArray?>(null) }
                 var pendingSaveLocalUri by remember { mutableStateOf<android.net.Uri?>(null) }
@@ -467,6 +646,14 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onRemoveAttachment = { id -> viewModel.removePendingAttachment(id) },
                                 onUpdateOrchestratorOptions = { opts -> viewModel.updateOrchestratorOptions(opts) },
+                                permissionPreset = permissionPreset,
+                                onCyclePermissionPreset = { viewModel.cyclePermissionPreset() },
+                                onVoiceInput = triggerVoiceInput,
+                                onOpenTerminal = {
+                                    showRemoteTerminal = true
+                                    viewModel.openRemoteTerminal()
+                                },
+                                onOpenLocalhostPreview = { showSandboxPreview = true },
                                 onOpenLogs = { showConnectionLogs = true }
                             )
                         }
@@ -609,6 +796,46 @@ class MainActivity : ComponentActivity() {
                         },
                         onClear = { viewModel.clearConnectionLogs() },
                         onDismiss = { showConnectionLogs = false }
+                    )
+                }
+
+                if (showRemoteTerminal) {
+                    RemoteTerminalDialog(
+                        state = remoteTerminalState,
+                        onReconnect = { viewModel.openRemoteTerminal() },
+                        onSendCommand = { cmd -> viewModel.sendRemoteTerminalCommand(cmd) },
+                        onSendInterrupt = { viewModel.sendRemoteTerminalInterrupt() },
+                        onClearOutput = { viewModel.clearRemoteTerminalOutput() },
+                        onQuoteText = handleQuoteText,
+                        onDismiss = {
+                            showRemoteTerminal = false
+                            viewModel.closeRemoteTerminal()
+                        }
+                    )
+                }
+
+                if (showSandboxPreview) {
+                    SandboxPreviewDialog(
+                        state = sandboxPreviewState,
+                        onFetch = { port, path -> viewModel.fetchSandboxPreview(port, path) },
+                        onQuoteText = handleQuoteText,
+                        onDismiss = { showSandboxPreview = false }
+                    )
+                }
+
+                if (showVoiceSheet) {
+                    val cloudVoiceClient = remember { viewModel.createRemoteAudioTranscriptionClient() }
+                    val cloudVoiceAvailable = authSession.hasUsableCredential() &&
+                        authSession.mode != AuthMode.SAPISID_COOKIE &&
+                        authSession.mode != AuthMode.NONE
+                    VoiceInputSheet(
+                        canSendNow = activeHost != null,
+                        remoteAudioClient = cloudVoiceClient,
+                        cloudVoiceAvailable = cloudVoiceAvailable,
+                        onInsert = { spoken -> viewModel.stageIncomingShare(spoken, emptyList()) },
+                        onSendNow = { spoken -> viewModel.sendMessage(spoken) },
+                        onFallbackSystemRecognizer = launchSystemVoiceFallback,
+                        onDismiss = { showVoiceSheet = false }
                     )
                 }
 
@@ -760,12 +987,19 @@ class MainActivity : ComponentActivity() {
                         },
                         onOpenExternal = {
                             val openName = previewState.savedLocalFileName.ifBlank { previewState.title }
-                            val viewIntent = if (previewState.hasLocalFile) {
+                            val fallbackUri = if (previewState.hasLocalFile) {
+                                android.net.Uri.parse(previewState.savedLocalUri)
+                            } else {
+                                null
+                            }
+                            val isApk = ArtifactDownloader.isApkFile(openName, previewState.mimeType)
+                            val effectiveMime = if (isApk) "application/vnd.android.package-archive" else previewState.mimeType
+                            val viewIntent = if (fallbackUri != null) {
                                 ArtifactDownloader.createShareOrOpenIntentFromUri(
                                     context = this@MainActivity,
-                                    localUri = android.net.Uri.parse(previewState.savedLocalUri),
+                                    localUri = fallbackUri,
                                     fileName = openName,
-                                    mimeType = previewState.mimeType,
+                                    mimeType = effectiveMime,
                                     openView = true
                                 )
                             } else {
@@ -775,21 +1009,47 @@ class MainActivity : ComponentActivity() {
                                         context = this@MainActivity,
                                         fileName = previewState.title,
                                         bytes = it,
-                                        mimeType = previewState.mimeType,
+                                        mimeType = effectiveMime,
                                         openView = true
                                     )
                                 }
                             }
                             if (viewIntent != null) {
-                                runCatching { startActivity(viewIntent) }.onFailure {
+                                if (isApk && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+                                    pendingOpenApkIntent = viewIntent
+                                    pendingOpenApkMeta = Triple(fallbackUri, openName, effectiveMime)
+                                    viewModel.stagePendingApkOpen(fallbackUri?.toString(), openName, effectiveMime)
                                     Toast.makeText(
                                         this@MainActivity,
-                                        if (appStrings.isEn) "No app found to open this file type" else "未找到可打开此类型文件的应用",
-                                        Toast.LENGTH_SHORT
+                                        if (appStrings.isEn) "Allow installing unknown apps to open this APK" else "请先允许安装未知应用，返回后将自动打开 APK",
+                                        Toast.LENGTH_LONG
                                     ).show()
+                                    val permIntent = Intent(
+                                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.parse("package:$packageName")
+                                    )
+                                    runCatching { installUnknownSourcesLauncher.launch(permIntent) }.onFailure { err ->
+                                        pendingOpenApkIntent = null
+                                        pendingOpenApkMeta = null
+                                        viewModel.consumePendingApkOpen()
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "${if (appStrings.isEn) "Cannot open install permission settings" else "无法打开安装权限设置"}: ${err.message}",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                } else {
+                                    startExternalViewIntent(
+                                        intent = viewIntent,
+                                        isApk = isApk,
+                                        fallbackLocalUri = fallbackUri,
+                                        fileName = openName,
+                                        mimeType = effectiveMime
+                                    )
                                 }
                             }
                         },
+                        onQuoteText = handleQuoteText,
                         onOpenNestedPath = { nestedPath -> viewModel.openLocalFilePreview(nestedPath) },
                         onDismiss = { viewModel.closeArtifactPreview() }
                     )
@@ -854,6 +1114,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 }
+                }
             }
         }
     }
@@ -864,15 +1125,120 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
         runCatching {
-            val dataStr = intent?.dataString ?: return
-            if (RemoteHostRepository.parseRemoteLink(dataStr) != null) {
-                val (host, _) = viewModel.pairAndSaveUrl(dataStr)
-                if (host != null && viewModel.authSession.value.hasUsableCredential()) {
-                    viewModel.openWorkspace(host)
+            when (intent.action) {
+                ACTION_INCOMING_TEXT -> {
+                    val txt = intent.getStringExtra(EXTRA_INCOMING_TEXT)?.trim().orEmpty()
+                    if (txt.isNotEmpty()) {
+                        viewModel.stageIncomingShare(txt, emptyList())
+                        Toast.makeText(
+                            this,
+                            if (AppI18n.isEnglish) "Text added to composer" else "已填入输入框草稿",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    intent.action = Intent.ACTION_MAIN
+                    intent.removeExtra(EXTRA_INCOMING_TEXT)
+                }
+                Intent.ACTION_SEND -> {
+                    val txt = intent.getStringExtra(Intent.EXTRA_TEXT)
+                        ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                        ?: ""
+                    val streamUri = readSingleStreamUri(intent)
+                    val uris = buildList {
+                        if (streamUri != null) add(streamUri)
+                        else intent.clipData?.let { cd ->
+                            for (i in 0 until cd.itemCount) {
+                                cd.getItemAt(i).uri?.let { add(it) }
+                            }
+                        }
+                    }
+                    if (txt.isNotBlank() || uris.isNotEmpty()) {
+                        viewModel.stageIncomingShare(txt, uris)
+                        Toast.makeText(
+                            this,
+                            if (AppI18n.isEnglish) "Shared content added to composer" else "分享内容已加入输入框",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    intent.action = Intent.ACTION_MAIN
+                }
+                Intent.ACTION_SEND_MULTIPLE -> {
+                    val txt = intent.getStringExtra(Intent.EXTRA_TEXT)
+                        ?: intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                        ?: ""
+                    val uris = readMultipleStreamUris(intent)
+                    if (txt.isNotBlank() || uris.isNotEmpty()) {
+                        viewModel.stageIncomingShare(txt, uris)
+                        Toast.makeText(
+                            this,
+                            if (AppI18n.isEnglish) "Shared files added to composer" else "分享文件已加入输入框",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    intent.action = Intent.ACTION_MAIN
+                }
+                ACTION_NEW_RUN -> {
+                    viewModel.handleNewRunQuickAction()
+                    intent.action = Intent.ACTION_MAIN
+                }
+                ACTION_VOICE_RUN -> {
+                    viewModel.requestVoicePrompt()
+                    intent.action = Intent.ACTION_MAIN
+                }
+                else -> {
+                    val dataStr = intent.dataString ?: return
+                    val normalized = when {
+                        dataStr.startsWith("com.google.antigravity://r/", ignoreCase = true) ||
+                            dataStr.startsWith("com.google.antigravity://remote/", ignoreCase = true) ->
+                            "https://antigravity.google.com/r/" + dataStr.substringAfterLast('/')
+                        dataStr.contains("/remote/", ignoreCase = true) ->
+                            dataStr.replace("/remote/", "/r/", ignoreCase = true)
+                        else -> dataStr
+                    }
+                    if (RemoteHostRepository.parseRemoteLink(normalized) != null) {
+                        val (host, _) = viewModel.pairAndSaveUrl(normalized)
+                        if (host != null && viewModel.authSession.value.hasUsableCredential()) {
+                            viewModel.openWorkspace(host)
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private fun readSingleStreamUri(intent: Intent): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+    }
+
+    private fun readMultipleStreamUris(intent: Intent): List<Uri> {
+        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+        }
+        if (!list.isNullOrEmpty()) return list
+        val fallback = ArrayList<Uri>()
+        intent.clipData?.let { cd ->
+            for (i in 0 until cd.itemCount) {
+                cd.getItemAt(i).uri?.let { fallback.add(it) }
+            }
+        }
+        return fallback
+    }
+
+    companion object {
+        const val ACTION_INCOMING_TEXT = "com.agyclient.app.ACTION_INCOMING_TEXT"
+        const val EXTRA_INCOMING_TEXT = "extra_incoming_text"
+        const val ACTION_NEW_RUN = "com.agyclient.app.ACTION_NEW_RUN"
+        const val ACTION_VOICE_RUN = "com.agyclient.app.ACTION_VOICE_RUN"
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {

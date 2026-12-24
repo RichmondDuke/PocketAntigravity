@@ -15,6 +15,7 @@ import androidx.lifecycle.viewModelScope
 import com.agyclient.app.auth.GoogleAuthManager
 import com.agyclient.app.crypto.MeshKeyManager
 import com.agyclient.app.data.ActiveDownloadState
+import com.agyclient.app.data.AgentPermissionPresetMode
 import com.agyclient.app.data.ApprovalRiskLevel
 import com.agyclient.app.data.ArtifactItem
 import com.agyclient.app.data.ArtifactPreviewState
@@ -59,8 +60,11 @@ import com.agyclient.app.protocol.HostCapabilityRegistry
 import com.agyclient.app.protocol.RelayInstanceMatcher
 import com.agyclient.app.remote.AntigravityRpcClient
 import com.agyclient.app.remote.BoqApiClient
+import com.agyclient.app.voice.RemoteAudioTranscriptionClient
 import com.agyclient.app.remote.DirectCloudClient
 import com.agyclient.app.remote.MeshWebRtcClient
+import com.agyclient.app.ui.screens.RemoteTerminalUiState
+import com.agyclient.app.ui.screens.SandboxPreviewUiState
 import com.agyclient.app.service.AgyActionBridge
 import com.agyclient.app.service.AgyKeepAliveService
 import kotlinx.coroutines.CancellationException
@@ -127,6 +131,225 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isProbingTerminal = MutableStateFlow(false)
     val isProbingTerminal: StateFlow<Boolean> = _isProbingTerminal.asStateFlow()
 
+    private val _remoteTerminalState = MutableStateFlow(RemoteTerminalUiState())
+    val remoteTerminalState: StateFlow<RemoteTerminalUiState> = _remoteTerminalState.asStateFlow()
+
+    private val _sandboxPreviewState = MutableStateFlow(SandboxPreviewUiState())
+    val sandboxPreviewState: StateFlow<SandboxPreviewUiState> = _sandboxPreviewState.asStateFlow()
+
+    private val _permissionPreset = MutableStateFlow(AgentPermissionPresetMode.UNSPECIFIED)
+    val permissionPreset: StateFlow<AgentPermissionPresetMode> = _permissionPreset.asStateFlow()
+
+    private val _pendingVoicePromptTrigger = MutableStateFlow(false)
+    val pendingVoicePromptTrigger: StateFlow<Boolean> = _pendingVoicePromptTrigger.asStateFlow()
+
+    private var remoteTerminalStreamJob: Job? = null
+    private var remoteTerminalInputStreamId: String = ""
+    private var remoteTerminalInputOffset: Long = 0L
+    private var remoteTerminalShellKind = TerminalChunkTransfer.ShellKind.POWERSHELL
+
+    fun requestVoicePrompt() {
+        _pendingVoicePromptTrigger.value = true
+    }
+
+    fun consumeVoicePromptTrigger() {
+        _pendingVoicePromptTrigger.value = false
+    }
+
+    fun handleNewRunQuickAction() {
+        val uuid = _activeInstanceUuid.value
+        if (!uuid.isNullOrBlank()) {
+            createNewConversation()
+        } else {
+            val host = _hosts.value.firstOrNull()
+            if (host != null && authManager.session.value.hasUsableCredential()) {
+                openWorkspace(host)
+            }
+        }
+    }
+
+    fun refreshPermissionPreset() {
+        val uuid = _activeInstanceUuid.value ?: return
+        viewModelScope.launch {
+            val preset = rpcClient.getPermissionPreset(uuid)
+            if (preset != AgentPermissionPresetMode.UNSPECIFIED) {
+                _permissionPreset.value = preset
+            }
+        }
+    }
+
+    fun cyclePermissionPreset() {
+        val uuid = _activeInstanceUuid.value ?: return
+        val next = when (_permissionPreset.value) {
+            AgentPermissionPresetMode.REQUEST_REVIEW -> AgentPermissionPresetMode.AUTO
+            AgentPermissionPresetMode.AUTO -> AgentPermissionPresetMode.TURBO
+            AgentPermissionPresetMode.TURBO -> AgentPermissionPresetMode.REQUEST_REVIEW
+            AgentPermissionPresetMode.UNSPECIFIED -> AgentPermissionPresetMode.TURBO
+        }
+        val prev = _permissionPreset.value
+        _permissionPreset.value = next
+        viewModelScope.launch {
+            runCatching { rpcClient.setPermissionPreset(uuid, next) }
+                .onFailure { err ->
+                    _permissionPreset.value = prev
+                    _workspaceError.value = bi(
+                        "切换权限预设失败: ${err.message}",
+                        "Failed to update permission preset: ${err.message}"
+                    )
+                }
+        }
+    }
+
+    fun openRemoteTerminal() {
+        val uuid = _activeInstanceUuid.value ?: return
+        val cid = _activeCascadeId.value.orEmpty()
+        val ws = _workspaces.value.firstOrNull().orEmpty()
+        remoteTerminalStreamJob?.cancel()
+        val prevTid = _remoteTerminalState.value.terminalId
+        if (prevTid.isNotBlank()) {
+            viewModelScope.launch { runCatching { rpcClient.closeTerminal(uuid, prevTid, force = true) } }
+        }
+        remoteTerminalInputStreamId = "agy-term-${UUID.randomUUID().toString().take(8)}"
+        remoteTerminalInputOffset = 0L
+        _remoteTerminalState.value = RemoteTerminalUiState(isConnecting = true)
+
+        remoteTerminalStreamJob = viewModelScope.launch {
+            try {
+                val info = rpcClient.createTerminal(
+                    instanceUuid = uuid,
+                    workspaceUri = ws,
+                    conversationId = cid,
+                    skipAdopt = true
+                )
+                remoteTerminalShellKind = TerminalChunkTransfer.detectShellKind(info.title, info.cwd, ws)
+                _remoteTerminalState.value = _remoteTerminalState.value.copy(
+                    terminalId = info.terminalId,
+                    title = info.title,
+                    cwd = info.cwd,
+                    isConnecting = false,
+                    isConnected = true,
+                    error = null
+                )
+                val buf = StringBuilder()
+                rpcClient.streamTerminalOutput(uuid, info.terminalId) { chunk ->
+                    val cleaned = AntigravityProto.stripAnsiEscapes(chunk.text)
+                    if (cleaned.isNotEmpty()) {
+                        buf.append(cleaned)
+                        if (buf.length > 64_000) {
+                            buf.delete(0, buf.length - 48_000)
+                        }
+                    }
+                    _remoteTerminalState.value = _remoteTerminalState.value.copy(
+                        title = chunk.title.ifBlank { _remoteTerminalState.value.title },
+                        cwd = chunk.cwd.ifBlank { _remoteTerminalState.value.cwd },
+                        output = buf.toString(),
+                        exitCode = chunk.exitCode ?: _remoteTerminalState.value.exitCode,
+                        isConnected = chunk.exitCode == null
+                    )
+                }
+                _remoteTerminalState.value = _remoteTerminalState.value.copy(isConnected = false)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (t: Throwable) {
+                _remoteTerminalState.value = _remoteTerminalState.value.copy(
+                    isConnecting = false,
+                    isConnected = false,
+                    error = t.message ?: t.javaClass.simpleName
+                )
+            }
+        }
+    }
+
+    fun sendRemoteTerminalCommand(command: String) {
+        val uuid = _activeInstanceUuid.value ?: return
+        val tid = _remoteTerminalState.value.terminalId
+        if (tid.isBlank()) return
+        val lineEnding = if (remoteTerminalShellKind == TerminalChunkTransfer.ShellKind.POSIX) "\n" else "\r\n"
+        val payload = command + lineEnding
+        viewModelScope.launch {
+            runCatching {
+                remoteTerminalInputOffset = rpcClient.sendTerminalCommand(
+                    instanceUuid = uuid,
+                    terminalId = tid,
+                    command = payload,
+                    inputStreamId = remoteTerminalInputStreamId,
+                    initialOffset = remoteTerminalInputOffset
+                )
+            }.onFailure { err ->
+                _remoteTerminalState.value = _remoteTerminalState.value.copy(error = err.message)
+            }
+        }
+    }
+
+    fun sendRemoteTerminalInterrupt() {
+        val uuid = _activeInstanceUuid.value ?: return
+        val tid = _remoteTerminalState.value.terminalId
+        if (tid.isBlank()) return
+        viewModelScope.launch {
+            runCatching {
+                val ack = rpcClient.sendTerminalInput(
+                    instanceUuid = uuid,
+                    terminalId = tid,
+                    inputBytes = byteArrayOf(0x03),
+                    inputStreamId = remoteTerminalInputStreamId,
+                    inputOffset = remoteTerminalInputOffset
+                )
+                remoteTerminalInputOffset = maxOf(ack, remoteTerminalInputOffset + 1L)
+            }
+        }
+    }
+
+    fun clearRemoteTerminalOutput() {
+        _remoteTerminalState.value = _remoteTerminalState.value.copy(output = "", error = null)
+    }
+
+    fun closeRemoteTerminal() {
+        val uuid = _activeInstanceUuid.value
+        val tid = _remoteTerminalState.value.terminalId
+        remoteTerminalStreamJob?.cancel()
+        remoteTerminalStreamJob = null
+        _remoteTerminalState.value = RemoteTerminalUiState()
+        if (!uuid.isNullOrBlank() && tid.isNotBlank()) {
+            viewModelScope.launch {
+                runCatching { rpcClient.closeTerminal(uuid, tid, force = true) }
+            }
+        }
+    }
+
+    fun fetchSandboxPreview(port: Int, path: String) {
+        val uuid = _activeInstanceUuid.value ?: return
+        val cid = _activeCascadeId.value.orEmpty()
+        val cleanPath = path.trim().ifBlank { "/" }.let { if (it.startsWith("/")) it else "/$it" }
+        _sandboxPreviewState.value = _sandboxPreviewState.value.copy(
+            portText = port.toString(),
+            pathText = cleanPath,
+            isLoading = true,
+            error = null
+        )
+        viewModelScope.launch {
+            runCatching {
+                rpcClient.fetchSandboxPort(
+                    instanceUuid = uuid,
+                    conversationId = cid,
+                    port = port,
+                    method = "GET",
+                    path = cleanPath
+                )
+            }.onSuccess { resp ->
+                _sandboxPreviewState.value = _sandboxPreviewState.value.copy(
+                    isLoading = false,
+                    response = resp,
+                    error = null
+                )
+            }.onFailure { err ->
+                _sandboxPreviewState.value = _sandboxPreviewState.value.copy(
+                    isLoading = false,
+                    error = err.message ?: err.javaClass.simpleName
+                )
+            }
+        }
+    }
+
     fun probeTerminalGateway(onResult: (AntigravityRpcClient.TerminalProbeResult) -> Unit) {
         if (_isProbingTerminal.value) return
         val uuid = _activeInstanceUuid.value
@@ -156,6 +379,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isProbingTerminal.value = false
             }
         }
+    }
+
+    data class PendingApkOpen(
+        val localUriString: String?,
+        val fileName: String,
+        val mimeType: String
+    )
+
+    private var pendingApkOpen: PendingApkOpen? = null
+
+    fun stagePendingApkOpen(localUriString: String?, fileName: String, mimeType: String) {
+        pendingApkOpen = PendingApkOpen(localUriString, fileName, mimeType)
+    }
+
+    fun consumePendingApkOpen(): PendingApkOpen? {
+        val cur = pendingApkOpen
+        pendingApkOpen = null
+        return cur
+    }
+
+    fun createRemoteAudioTranscriptionClient(): RemoteAudioTranscriptionClient {
+        return RemoteAudioTranscriptionClient(boqApi)
     }
 
     fun getConnectionSummaryHeader(): String {
@@ -486,11 +731,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rpcClient.startMeshUpgrade(uuid, force = true)
                 } else if (pausedDurationMs >= 5_000L) {
                     viewModelScope.launch {
-                        val alive = rpcClient.probeMeshHealth(uuid, timeoutMs = 2_500L)
-                        if (!alive && _activeInstanceUuid.value == uuid) {
-                            ConnectionLogStore.warn("VM", "Mesh probe failed on $reason -> restarting P2P handshake")
-                            rpcClient.evictStaleConnections()
-                            rpcClient.startMeshUpgrade(uuid, force = true)
+                        try {
+                            val alive = rpcClient.probeMeshHealth(uuid, timeoutMs = 2_500L)
+                            if (!alive && _activeInstanceUuid.value == uuid) {
+                                ConnectionLogStore.warn("VM", "Mesh probe failed on $reason -> restarting P2P handshake")
+                                rpcClient.evictStaleConnections()
+                                rpcClient.startMeshUpgrade(uuid, force = true)
+                            }
+                        } catch (c: CancellationException) {
+                            throw c
+                        } catch (t: Throwable) {
+                            ConnectionLogStore.warn("VM", "Mesh health probe failed on $reason: ${t.message}")
                         }
                     }
                 }
@@ -554,16 +805,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         } else {
                             viewModelScope.launch {
-                                val highest = _steps.value.maxOfOrNull { it.index } ?: -1
-                                val fetchStart = if (highest >= 2) highest - 2 else 0
-                                val (delta, alreadyMerged) = fetchHistoryPage(
-                                    instanceUuid = uuid,
-                                    cascadeId = cid,
-                                    startIndex = fetchStart,
-                                    endIndexExclusive = fetchStart + 100
-                                )
-                                if (!alreadyMerged && _activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && delta.isNotEmpty()) {
-                                    mergeSteps(delta)
+                                try {
+                                    val highest = _steps.value.maxOfOrNull { it.index } ?: -1
+                                    val fetchStart = if (highest >= 2) highest - 2 else 0
+                                    val (delta, alreadyMerged) = fetchHistoryPage(
+                                        instanceUuid = uuid,
+                                        cascadeId = cid,
+                                        startIndex = fetchStart,
+                                        endIndexExclusive = fetchStart + 100
+                                    )
+                                    if (!alreadyMerged && _activeInstanceUuid.value == uuid && _activeCascadeId.value == cid && delta.isNotEmpty()) {
+                                        mergeSteps(delta)
+                                    }
+                                } catch (c: CancellationException) {
+                                    throw c
+                                } catch (t: Throwable) {
+                                    ConnectionLogStore.warn(
+                                        "VM",
+                                        "Light recovery delta fetch failed ($reason): ${t.message ?: t.javaClass.simpleName}"
+                                    )
                                 }
                             }
                         }
@@ -624,6 +884,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val targetCid = cid.ifBlank { _activeCascadeId.value.orEmpty() }
                 if (targetCid.isBlank()) return@registerHandlers false
                 rpcClient.cancelInvocation(uuid, targetCid)
+                true
+            },
+            onReply = { cid, replyText ->
+                val uuid = _activeInstanceUuid.value ?: return@registerHandlers false
+                val targetCid = cid.ifBlank { _activeCascadeId.value.orEmpty() }
+                if (targetCid.isBlank()) return@registerHandlers false
+                withContext(Dispatchers.Main.immediate) {
+                    if (targetCid == _activeCascadeId.value) {
+                        sendMessage(replyText, overrideMode = SendDispatchMode.STEER)
+                    } else {
+                        viewModelScope.launch {
+                            runCatching {
+                                rpcClient.sendUserMessage(
+                                    instanceUuid = uuid,
+                                    cascadeId = targetCid,
+                                    text = replyText,
+                                    modelEnum = _selectedModelEnum.value.takeIf { it.isNotBlank() }
+                                )
+                            }
+                        }
+                    }
+                }
                 true
             }
         )
@@ -1330,6 +1612,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _earliestLoadedStepIndex.value = 0
         _totalServerSteps.value = 0
         _composerDraft.value = ""
+        refreshPermissionPreset()
 
         val origin = parsed?.baseOrigin.orEmpty()
         if (origin.contains("googleapis.com") || origin.contains("google.com")) {
@@ -1681,7 +1964,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _activeCascadeId.value?.let { prevCid ->
             if (prevCid.isNotBlank()) outboxStore.saveDraft(prevCid, _composerDraft.value)
         }
-        _composerDraft.value = outboxStore.loadDraft(cascadeId)
+        val savedDraft = outboxStore.loadDraft(cascadeId)
+        val stagedIncoming = pendingIncomingDraft
+        pendingIncomingDraft = ""
+        _composerDraft.value = mergeDraftWithIncoming(savedDraft, stagedIncoming)
 
         selectJob?.cancel()
         streamJob?.cancel()
@@ -1719,6 +2005,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             knownStepCount = summary?.stepCount ?: 0,
             lastUserPromptStepIndex = summary?.lastUserInputStepIndex
         )
+    }
+
+    private var pendingIncomingDraft: String = ""
+
+    private fun mergeDraftWithIncoming(existing: String, incoming: String): String {
+        val cleanIncoming = incoming.trim()
+        if (cleanIncoming.isEmpty()) return existing
+        val cleanExisting = existing.trimEnd()
+        return if (cleanExisting.isEmpty()) cleanIncoming else "$cleanExisting\n\n$cleanIncoming"
+    }
+
+    fun stageIncomingShare(text: String, uris: List<Uri>) {
+        val cleanText = text.trim()
+        if (cleanText.isNotEmpty()) {
+            val activeCid = _activeCascadeId.value
+            if (!activeCid.isNullOrBlank()) {
+                val merged = mergeDraftWithIncoming(_composerDraft.value, cleanText)
+                updateDraftText(merged)
+            } else {
+                pendingIncomingDraft = mergeDraftWithIncoming(pendingIncomingDraft, cleanText)
+                _composerDraft.value = mergeDraftWithIncoming(_composerDraft.value, cleanText)
+            }
+        }
+        if (uris.isNotEmpty()) {
+            attachLocalUris(uris)
+        }
     }
 
     fun updateDraftText(text: String) {
@@ -3791,7 +4103,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 AgyKeepAliveService.postAgentAlert(
                     ctx,
                     title = if (en) "$hostTitle Replied" else "$hostTitle 已回复",
-                    message = if (en) "Agent turn completed. Tap to view response." else "任务回合已执行完成，点击查看结果"
+                    message = if (en) "Agent turn completed. Tap to view response." else "任务回合已执行完成，点击查看结果",
+                    cascadeId = _activeCascadeId.value.orEmpty()
                 )
             }
             syncLiveServiceNotification()

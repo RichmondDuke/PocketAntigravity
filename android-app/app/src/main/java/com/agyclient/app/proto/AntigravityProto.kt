@@ -1,5 +1,6 @@
 package com.agyclient.app.proto
 
+import com.agyclient.app.data.AgentPermissionPresetMode
 import com.agyclient.app.data.ArtifactItem
 import com.agyclient.app.data.CascadeRunStatus
 import com.agyclient.app.data.CascadeStepItem
@@ -17,11 +18,14 @@ import com.agyclient.app.data.QuestionEntry
 import com.agyclient.app.data.QuestionOption
 import com.agyclient.app.data.QuotaBucketItem
 import com.agyclient.app.data.RemoteFilePayload
+import com.agyclient.app.data.SandboxHttpHeader
+import com.agyclient.app.data.SandboxPortResponse
 import com.agyclient.app.data.SlashCommandItem
 import com.agyclient.app.data.StepKind
 import com.agyclient.app.data.StepStatus
 import com.agyclient.app.data.StreamUsageUpdate
 import com.agyclient.app.data.TerminalInfo
+import com.agyclient.app.data.TerminalOutputChunk
 import com.agyclient.app.data.UsageFormatters
 import com.agyclient.app.data.UsageSnapshot
 import com.agyclient.app.data.UserMediaAttachment
@@ -3042,5 +3046,111 @@ object AntigravityProto {
             splitGroupId = obj.optString("splitGroupId", "").ifBlank { obj.optString("split_group_id", "") },
             workspaceUri = obj.optString("workspaceUri", "").ifBlank { obj.optString("workspace_uri", "") }
         )
+    }
+
+    fun encodeStreamTerminalOutputJson(terminalId: String): ByteArray {
+        val body = JSONObject().put("terminalId", terminalId).toString()
+        return WireCodec.encodeConnectEnvelope(body.toByteArray(Charsets.UTF_8))
+    }
+
+    fun decodeStreamTerminalOutputJson(jsonStr: String): TerminalOutputChunk? {
+        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return null
+        val outB64 = obj.optString("output", "")
+        val outBytes = if (outB64.isNotEmpty()) {
+            runCatching { WireCodec.b64Decode(outB64) }.getOrDefault(ByteArray(0))
+        } else {
+            ByteArray(0)
+        }
+        val exitCode = when {
+            obj.has("exitCode") && !obj.isNull("exitCode") -> obj.optInt("exitCode")
+            obj.has("exit_code") && !obj.isNull("exit_code") -> obj.optInt("exit_code")
+            else -> null
+        }
+        return TerminalOutputChunk(
+            output = outBytes,
+            exitCode = exitCode,
+            title = obj.optString("title", ""),
+            cwd = obj.optString("cwd", ""),
+            isScrollback = obj.optBoolean("isScrollback", obj.optBoolean("is_scrollback", false))
+        )
+    }
+
+    private val ANSI_ESCAPE_REGEX = Regex("""\u001B\[[0-9;?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)|\u001B[@-Z\\-_]""")
+
+    fun stripAnsiEscapes(text: String): String =
+        text.replace(ANSI_ESCAPE_REGEX, "").replace("\r\n", "\n").replace("\r", "\n")
+
+    // -------------------------------------------------------------------------
+    // FetchSandboxPort (localhost dev server preview) & Permission Presets
+    // -------------------------------------------------------------------------
+
+    fun encodeFetchSandboxPortJson(
+        conversationId: String,
+        port: Int,
+        method: String = "GET",
+        path: String = "/",
+        headers: List<SandboxHttpHeader> = emptyList(),
+        body: ByteArray? = null,
+        userInitiated: Boolean = true
+    ): String {
+        val cleanPath = if (path.startsWith("/")) path else "/$path"
+        return JSONObject().apply {
+            if (conversationId.isNotBlank()) put("conversationId", conversationId)
+            put("port", port)
+            put("method", method)
+            put("path", cleanPath)
+            if (headers.isNotEmpty()) {
+                val arr = JSONArray()
+                headers.forEach { h ->
+                    arr.put(JSONObject().put("name", h.name).put("value", h.value))
+                }
+                put("headers", arr)
+            }
+            if (body != null && body.isNotEmpty()) {
+                put("body", WireCodec.b64Encode(body))
+            }
+            put("userInitiated", userInitiated)
+            put("backgroundPoll", false)
+        }.toString()
+    }
+
+    fun decodeFetchSandboxPortJson(jsonStr: String): SandboxPortResponse {
+        val obj = JSONObject(jsonStr)
+        val status = obj.optInt("statusCode", obj.optInt("status_code", 0))
+        val hdrs = ArrayList<SandboxHttpHeader>()
+        obj.optJSONArray("headers")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val h = arr.optJSONObject(i) ?: continue
+                val n = h.optString("name", "")
+                if (n.isNotEmpty()) hdrs.add(SandboxHttpHeader(n, h.optString("value", "")))
+            }
+        }
+        val bodyB64 = obj.optString("body", "")
+        val bodyBytes = if (bodyB64.isNotEmpty()) {
+            runCatching { WireCodec.b64Decode(bodyB64) }.getOrDefault(ByteArray(0))
+        } else {
+            ByteArray(0)
+        }
+        return SandboxPortResponse(
+            statusCode = status,
+            headers = hdrs,
+            body = bodyBytes,
+            truncated = obj.optBoolean("truncated", false)
+        )
+    }
+
+    fun decodePermissionSettingsPresetJson(jsonStr: String): AgentPermissionPresetMode {
+        val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return AgentPermissionPresetMode.UNSPECIFIED
+        val raw = obj.optString("globalPreset", "")
+            .ifBlank { obj.optString("global_preset", "") }
+            .ifBlank { obj.optJSONObject("global")?.optString("permissionPreset", "").orEmpty() }
+            .ifBlank { obj.optString("preset", "") }
+        return AgentPermissionPresetMode.fromWire(raw)
+    }
+
+    fun encodeUpdatePermissionSettingsJson(preset: AgentPermissionPresetMode): String {
+        return JSONObject().apply {
+            put("preset", preset.wireValue)
+        }.toString()
     }
 }

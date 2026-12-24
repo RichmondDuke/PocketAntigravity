@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
@@ -74,6 +75,7 @@ import com.agyclient.app.data.ArtifactItem
 import com.agyclient.app.data.ArtifactPreviewState
 import com.agyclient.app.i18n.LocalAppStrings
 import com.agyclient.app.ui.components.AntigravityMarkdownView
+import com.agyclient.app.ui.components.ProvideAgyTextToolbar
 import com.agyclient.app.ui.theme.AgyAmber
 import com.agyclient.app.ui.theme.AgyBg
 import com.agyclient.app.ui.theme.AgyBodyText
@@ -400,6 +402,7 @@ fun ArtifactPreviewDialog(
     onSaveAs: () -> Unit,
     onShare: () -> Unit,
     onOpenExternal: () -> Unit,
+    onQuoteText: (String) -> Unit = {},
     onOpenNestedPath: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -420,6 +423,7 @@ fun ArtifactPreviewDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        ProvideAgyTextToolbar(onQuoteText = onQuoteText) {
         Scaffold(
             containerColor = AgyBg,
             topBar = {
@@ -791,13 +795,15 @@ fun ArtifactPreviewDialog(
                                         .horizontalScroll(rememberScrollState())
                                         .padding(12.dp)
                                 ) {
-                                    Text(
-                                        text = state.textContent,
-                                        color = AgyBodyText,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 12.sp,
-                                        lineHeight = 18.sp
-                                    )
+                                    SelectionContainer {
+                                        Text(
+                                            text = state.textContent,
+                                            color = AgyBodyText,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 12.sp,
+                                            lineHeight = 18.sp
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -827,6 +833,7 @@ fun ArtifactPreviewDialog(
                     }
                 }
             }
+        }
         }
     }
 }

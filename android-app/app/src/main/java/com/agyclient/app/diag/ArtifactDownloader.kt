@@ -506,6 +506,7 @@ object ArtifactDownloader {
         )
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun createShareOrOpenIntentFromUri(
         context: Context,
         localUri: Uri,
@@ -559,6 +560,39 @@ object ArtifactDownloader {
         }
     }
 
+    fun isApkFile(fileName: String, mimeType: String = ""): Boolean {
+        return fileName.trim().lowercase().endsWith(".apk") ||
+            mimeType.trim().equals("application/vnd.android.package-archive", ignoreCase = true)
+    }
+
+    fun copyLocalUriToFileProviderIntent(
+        context: Context,
+        localUri: Uri,
+        fileName: String,
+        mimeType: String = guessMimeType(fileName)
+    ): Intent {
+        val safeName = sanitizeFileName(fileName)
+        val cacheDir = File(context.cacheDir, "shared_artifacts").apply { mkdirs() }
+        val file = File(cacheDir, safeName)
+        val ins = context.contentResolver.openInputStream(localUri)
+            ?: throw IOException(
+                if (com.agyclient.app.i18n.AppI18n.isEnglish) "Cannot read local file"
+                else "无法读取本地已下载文件"
+            )
+        ins.use { input ->
+            file.outputStream().use { output ->
+                input.copyTo(output, bufferSize = 16 * 1024)
+                output.flush()
+            }
+        }
+        val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        return Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, mimeType)
+            clipData = android.content.ClipData.newRawUri(safeName, contentUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     fun createShareOrOpenIntent(
         context: Context,
         fileName: String,
@@ -575,6 +609,7 @@ object ArtifactDownloader {
         return if (openView) {
             Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(contentUri, mimeType)
+                clipData = android.content.ClipData.newRawUri(safeName, contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } else {
@@ -582,6 +617,7 @@ object ArtifactDownloader {
                 type = mimeType
                 putExtra(Intent.EXTRA_STREAM, contentUri)
                 putExtra(Intent.EXTRA_SUBJECT, safeName)
+                clipData = android.content.ClipData.newRawUri(safeName, contentUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooserTitle = if (com.agyclient.app.i18n.AppI18n.isEnglish) {
@@ -589,7 +625,9 @@ object ArtifactDownloader {
             } else {
                 "分享或导出产物: $safeName"
             }
-            Intent.createChooser(send, chooserTitle)
+            Intent.createChooser(send, chooserTitle).apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
     }
 }

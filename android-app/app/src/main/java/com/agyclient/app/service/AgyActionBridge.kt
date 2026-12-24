@@ -27,6 +27,9 @@ object AgyActionBridge {
     private var liveCancelHandler: (suspend (cascadeId: String) -> Boolean)? = null
 
     @Volatile
+    private var liveReplyHandler: (suspend (cascadeId: String, text: String) -> Boolean)? = null
+
+    @Volatile
     var latestPending: PendingContext? = null
 
     @Volatile
@@ -37,15 +40,18 @@ object AgyActionBridge {
 
     fun registerHandlers(
         onResolve: suspend (cascadeId: String, stepIndex: Int, approve: Boolean) -> Boolean,
-        onCancel: suspend (cascadeId: String) -> Boolean
+        onCancel: suspend (cascadeId: String) -> Boolean,
+        onReply: (suspend (cascadeId: String, text: String) -> Boolean)? = null
     ) {
         liveResolveHandler = onResolve
         liveCancelHandler = onCancel
+        liveReplyHandler = onReply
     }
 
     fun clearHandlers() {
         liveResolveHandler = null
         liveCancelHandler = null
+        liveReplyHandler = null
     }
 
     suspend fun resolveFromNotification(
@@ -91,6 +97,35 @@ object AgyActionBridge {
             val boq = BoqApiClient(auth)
             val mesh = MeshWebRtcClient(appContext, boq, com.agyclient.app.crypto.MeshKeyManager(appContext))
             AntigravityRpcClient(boq, mesh).cancelInvocation(uuid, cid)
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun sendReplyFromNotification(
+        appContext: Context,
+        cascadeId: String,
+        text: String
+    ): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        val targetCid = cascadeId.ifBlank { activeCascadeId }
+        val handledByVm = runCatching {
+            liveReplyHandler?.invoke(targetCid, clean)
+        }.getOrNull() == true
+        if (handledByVm) return true
+
+        val uuid = activeInstanceUuid
+        if (uuid.isBlank() || targetCid.isBlank()) return false
+        return runCatching {
+            val auth = GoogleAuthManager(appContext)
+            val boq = BoqApiClient(auth)
+            val mesh = MeshWebRtcClient(appContext, boq, com.agyclient.app.crypto.MeshKeyManager(appContext))
+            AntigravityRpcClient(boq, mesh).sendUserMessage(
+                instanceUuid = uuid,
+                cascadeId = targetCid,
+                text = clean,
+                modelEnum = null
+            )
             true
         }.getOrDefault(false)
     }

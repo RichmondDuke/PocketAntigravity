@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckBox
@@ -46,11 +48,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -328,132 +332,136 @@ fun AntigravityMarkdownView(
         }
     }
 
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        blocks.forEach { block ->
-            when (block) {
-                is AgyMdBlock.Heading -> {
-                    val hSize = when (block.level) {
-                        1 -> 20.sp
-                        2 -> 18.sp
-                        3 -> 16.sp
-                        else -> 15.sp
+    SelectionContainer {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            blocks.forEach { block ->
+                when (block) {
+                    is AgyMdBlock.Heading -> {
+                        val hSize = when (block.level) {
+                            1 -> 20.sp
+                            2 -> 18.sp
+                            3 -> 16.sp
+                            else -> 15.sp
+                        }
+                        val hLh = when (block.level) {
+                            1 -> 26.sp
+                            2 -> 24.sp
+                            3 -> 22.sp
+                            else -> 21.sp
+                        }
+                        MdInlineText(
+                            text = block.text,
+                            baseStyle = TextStyle(
+                                color = AgyText,
+                                fontSize = hSize,
+                                lineHeight = hLh,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            onLinkClick = onLinkTap,
+                            modifier = Modifier.padding(top = if (block.level <= 2) 4.dp else 2.dp)
+                        )
                     }
-                    val hLh = when (block.level) {
-                        1 -> 26.sp
-                        2 -> 24.sp
-                        3 -> 22.sp
-                        else -> 21.sp
+
+                    is AgyMdBlock.Paragraph -> {
+                        MdInlineText(
+                            text = block.text,
+                            baseStyle = TextStyle(
+                                color = textColor,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = lineHeightSp.sp
+                            ),
+                            onLinkClick = onLinkTap
+                        )
                     }
-                    MdInlineText(
-                        text = block.text,
-                        baseStyle = TextStyle(
-                            color = AgyText,
-                            fontSize = hSize,
-                            lineHeight = hLh,
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        onLinkClick = onLinkTap,
-                        modifier = Modifier.padding(top = if (block.level <= 2) 4.dp else 2.dp)
-                    )
-                }
 
-                is AgyMdBlock.Paragraph -> {
-                    MdInlineText(
-                        text = block.text,
-                        baseStyle = TextStyle(
-                            color = textColor,
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = lineHeightSp.sp
-                        ),
-                        onLinkClick = onLinkTap
-                    )
-                }
+                    is AgyMdBlock.CodeBlock -> {
+                        MdCodeBlockCard(language = block.language, code = block.code)
+                    }
 
-                is AgyMdBlock.CodeBlock -> {
-                    MdCodeBlockCard(language = block.language, code = block.code)
-                }
+                    is AgyMdBlock.Blockquote -> {
+                        MdCalloutOrQuoteBlock(
+                            alertKind = block.alertKind,
+                            lines = block.lines,
+                            onLinkClick = onLinkTap
+                        )
+                    }
 
-                is AgyMdBlock.Blockquote -> {
-                    MdCalloutOrQuoteBlock(
-                        alertKind = block.alertKind,
-                        lines = block.lines,
-                        onLinkClick = onLinkTap
-                    )
-                }
-
-                is AgyMdBlock.ListBlock -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        block.items.forEach { item ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = (item.indent.coerceAtMost(4) * 14).dp),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                when {
-                                    item.taskState != null -> {
-                                        val (icon, tint) = when (item.taskState) {
-                                            'x' -> Icons.Rounded.CheckBox to AgyGreen
-                                            '/' -> Icons.Rounded.IndeterminateCheckBox to AgyPrimary
-                                            else -> Icons.Rounded.CheckBoxOutlineBlank to AgyMuted
+                    is AgyMdBlock.ListBlock -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            block.items.forEach { item ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = (item.indent.coerceAtMost(4) * 14).dp),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    DisableSelection {
+                                        when {
+                                            item.taskState != null -> {
+                                                val (icon, tint) = when (item.taskState) {
+                                                    'x' -> Icons.Rounded.CheckBox to AgyGreen
+                                                    '/' -> Icons.Rounded.IndeterminateCheckBox to AgyPrimary
+                                                    else -> Icons.Rounded.CheckBoxOutlineBlank to AgyMuted
+                                                }
+                                                Icon(
+                                                    imageVector = icon,
+                                                    contentDescription = null,
+                                                    tint = tint,
+                                                    modifier = Modifier
+                                                        .padding(top = 3.dp)
+                                                        .size(16.dp)
+                                                )
+                                            }
+                                            item.orderedNum != null -> {
+                                                Text(
+                                                    text = "${item.orderedNum}.",
+                                                    color = AgyMuted,
+                                                    fontSize = fontSizeSp.sp,
+                                                    lineHeight = lineHeightSp.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                            else -> {
+                                                Text(
+                                                    text = "•",
+                                                    color = AgyPrimary,
+                                                    fontSize = fontSizeSp.sp,
+                                                    lineHeight = lineHeightSp.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
                                         }
-                                        Icon(
-                                            imageVector = icon,
-                                            contentDescription = null,
-                                            tint = tint,
-                                            modifier = Modifier
-                                                .padding(top = 3.dp)
-                                                .size(16.dp)
-                                        )
                                     }
-                                    item.orderedNum != null -> {
-                                        Text(
-                                            text = "${item.orderedNum}.",
-                                            color = AgyMuted,
+                                    MdInlineText(
+                                        text = item.text,
+                                        baseStyle = TextStyle(
+                                            color = textColor,
                                             fontSize = fontSizeSp.sp,
-                                            lineHeight = lineHeightSp.sp,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    }
-                                    else -> {
-                                        Text(
-                                            text = "•",
-                                            color = AgyPrimary,
-                                            fontSize = fontSizeSp.sp,
-                                            lineHeight = lineHeightSp.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
+                                            lineHeight = lineHeightSp.sp
+                                        ),
+                                        onLinkClick = onLinkTap,
+                                        modifier = Modifier.weight(1f)
+                                    )
                                 }
-                                MdInlineText(
-                                    text = item.text,
-                                    baseStyle = TextStyle(
-                                        color = textColor,
-                                        fontSize = fontSizeSp.sp,
-                                        lineHeight = lineHeightSp.sp
-                                    ),
-                                    onLinkClick = onLinkTap,
-                                    modifier = Modifier.weight(1f)
-                                )
                             }
                         }
                     }
-                }
 
-                is AgyMdBlock.TableBlock -> {
-                    MdTableCard(headers = block.headers, rows = block.rows, onLinkClick = onLinkTap)
-                }
+                    is AgyMdBlock.TableBlock -> {
+                        MdTableCard(headers = block.headers, rows = block.rows, onLinkClick = onLinkTap)
+                    }
 
-                AgyMdBlock.ThematicBreak -> {
-                    Divider(
-                        color = AgySubtleDivider,
-                        thickness = 1.dp,
-                        modifier = Modifier.padding(vertical = 4.dp)
-                    )
+                    AgyMdBlock.ThematicBreak -> {
+                        Divider(
+                            color = AgySubtleDivider,
+                            thickness = 1.dp,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -484,14 +492,15 @@ private fun MdCodeBlockCard(
             .border(1.dp, AgyBorder, RoundedCornerShape(12.dp))
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(AgySurfaceVariant.copy(alpha = 0.5f))
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
+            DisableSelection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(AgySurfaceVariant.copy(alpha = 0.5f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                 Text(
                     text = language.ifBlank { "code" },
                     color = AgyPrimary,
@@ -548,6 +557,7 @@ private fun MdCodeBlockCard(
                         )
                     }
                 }
+            }
             }
             Divider(color = AgySubtleDivider, thickness = 1.dp)
             Box(
@@ -611,17 +621,19 @@ private fun MdCalloutOrQuoteBlock(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             if (label != null && icon != null) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
-                    Text(
-                        text = label,
-                        color = accent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                DisableSelection {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
+                        Text(
+                            text = label,
+                            color = accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
             val bodyText = lines.joinToString("\n")
@@ -717,16 +729,28 @@ private fun MdInlineText(
     modifier: Modifier = Modifier
 ) {
     val annotated = remember(text) { buildMdAnnotatedString(text) }
-    @Suppress("DEPRECATION")
-    ClickableText(
-        text = annotated,
-        style = baseStyle,
-        modifier = modifier,
-        onClick = { offset ->
-            annotated.getStringAnnotations(LINK_TAG, offset, offset).firstOrNull()?.let { ann ->
-                onLinkClick(ann.item)
+    var layoutResult by remember(annotated) { mutableStateOf<TextLayoutResult?>(null) }
+    val hasLinks = remember(annotated) {
+        annotated.getStringAnnotations(LINK_TAG, 0, annotated.length).isNotEmpty()
+    }
+    val tapModifier = if (hasLinks) {
+        modifier.pointerInput(annotated) {
+            detectTapGestures { pos ->
+                val layout = layoutResult ?: return@detectTapGestures
+                val offset = layout.getOffsetForPosition(pos)
+                annotated.getStringAnnotations(LINK_TAG, offset, offset).firstOrNull()?.let { ann ->
+                    onLinkClick(ann.item)
+                }
             }
         }
+    } else {
+        modifier
+    }
+    Text(
+        text = annotated,
+        style = baseStyle,
+        modifier = tapModifier,
+        onTextLayout = { layoutResult = it }
     )
 }
 

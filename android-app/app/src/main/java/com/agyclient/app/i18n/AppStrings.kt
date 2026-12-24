@@ -401,6 +401,22 @@ interface AppStrings {
     val serviceHighRiskAllow: String
     val serviceAllow: String
     val serviceDeny: String
+    val serviceReply: String
+    val serviceReplyHint: String
+    val serviceReplySent: String
+    val servicePublicAlertApproval: String
+    val servicePublicAlertReply: String
+    val remoteTerminalTitle: String
+    val remoteTerminalSubtitle: String
+    val remoteTerminalHint: String
+    val remoteTerminalEmpty: String
+    val localhostPreviewTitle: String
+    val localhostPreviewSubtitle: String
+    val localhostPreviewEmpty: String
+    val portLabel: String
+    val pathLabel: String
+    val voiceInputLabel: String
+    val voiceUnavailable: String
     fun formatRunningStep(title: String, count: Int): String = if (isEn) {
         "Running · ${title.ifBlank { "Step $count" }}"
     } else {
@@ -883,6 +899,22 @@ object ZhCnStrings : AppStrings {
     override val serviceHighRiskAllow = "高危放行"
     override val serviceAllow = "允许"
     override val serviceDeny = "拒绝"
+    override val serviceReply = "回复引导"
+    override val serviceReplyHint = "输入指令并发送给 Agent..."
+    override val serviceReplySent = "已发送回复给 Agent"
+    override val servicePublicAlertApproval = "Agent 等待确认（解锁查看详情）"
+    override val servicePublicAlertReply = "Agent 有新回复（解锁查看详情）"
+    override val remoteTerminalTitle = "远程终端"
+    override val remoteTerminalSubtitle = "实时连接桌面 Shell 输出与输入"
+    override val remoteTerminalHint = "输入命令后发送..."
+    override val remoteTerminalEmpty = "等待终端输出..."
+    override val localhostPreviewTitle = "Localhost 预览"
+    override val localhostPreviewSubtitle = "通过 FetchSandboxPort 代理桌面开发服务"
+    override val localhostPreviewEmpty = "输入桌面本地端口（如 3000 / 5173）并点击打开"
+    override val portLabel = "端口"
+    override val pathLabel = "路径"
+    override val voiceInputLabel = "语音输入"
+    override val voiceUnavailable = "当前设备不支持系统语音识别"
 }
 
 object EnStrings : AppStrings {
@@ -1245,6 +1277,22 @@ object EnStrings : AppStrings {
     override val serviceHighRiskAllow = "Allow High-Risk"
     override val serviceAllow = "Allow"
     override val serviceDeny = "Deny"
+    override val serviceReply = "Reply"
+    override val serviceReplyHint = "Send follow-up instruction..."
+    override val serviceReplySent = "Reply sent to Agent"
+    override val servicePublicAlertApproval = "Agent waiting for approval (unlock to view details)"
+    override val servicePublicAlertReply = "New Agent reply (unlock to view details)"
+    override val remoteTerminalTitle = "Remote Terminal"
+    override val remoteTerminalSubtitle = "Live desktop shell I/O via StreamTerminalOutput"
+    override val remoteTerminalHint = "Type command..."
+    override val remoteTerminalEmpty = "Waiting for terminal output..."
+    override val localhostPreviewTitle = "Localhost Preview"
+    override val localhostPreviewSubtitle = "Proxy desktop dev server via FetchSandboxPort"
+    override val localhostPreviewEmpty = "Enter a desktop localhost port (e.g. 3000 / 5173) and tap Open"
+    override val portLabel = "Port"
+    override val pathLabel = "Path"
+    override val voiceInputLabel = "Voice"
+    override val voiceUnavailable = "Speech recognition unavailable on this device"
 }
 
 object AppI18n {

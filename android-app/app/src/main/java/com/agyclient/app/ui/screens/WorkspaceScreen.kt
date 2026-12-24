@@ -41,6 +41,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddComment
@@ -66,6 +67,9 @@ import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Psychology
@@ -144,6 +148,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.agyclient.app.data.AgentPermissionPresetMode
 import com.agyclient.app.data.ApprovalRiskLevel
 import com.agyclient.app.data.AuthSession
 import com.agyclient.app.data.CascadeRunStatus
@@ -283,6 +288,11 @@ fun WorkspaceScreen(
     onPickFiles: () -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
     onUpdateOrchestratorOptions: (OrchestratorOptions) -> Unit = {},
+    permissionPreset: AgentPermissionPresetMode = AgentPermissionPresetMode.UNSPECIFIED,
+    onCyclePermissionPreset: () -> Unit = {},
+    onVoiceInput: () -> Unit = {},
+    onOpenTerminal: () -> Unit = {},
+    onOpenLocalhostPreview: () -> Unit = {},
     onOpenLogs: () -> Unit = {}
 ) {
     val s = LocalAppStrings.current
@@ -958,6 +968,14 @@ fun WorkspaceScreen(
                                     coroutineScope.launch { rightDrawerState.close() }
                                     onOpenLogs()
                                 },
+                                onOpenTerminal = {
+                                    coroutineScope.launch { rightDrawerState.close() }
+                                    onOpenTerminal()
+                                },
+                                onOpenLocalhostPreview = {
+                                    coroutineScope.launch { rightDrawerState.close() }
+                                    onOpenLocalhostPreview()
+                                },
                                 onOpenUsage = {
                                     coroutineScope.launch { rightDrawerState.close() }
                                     onRefreshUsage()
@@ -1381,6 +1399,49 @@ fun WorkspaceScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                     Text(s.fileChip, color = AgyText, fontSize = 11.sp)
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(AgyBubble)
+                                        .border(1.dp, AgyBorder, RoundedCornerShape(10.dp))
+                                        .clickable { onVoiceInput() }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Mic,
+                                        contentDescription = s.voiceInputLabel,
+                                        tint = AgyViolet,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+
+                                val presetTint = when (permissionPreset) {
+                                    AgentPermissionPresetMode.TURBO -> AgyAmber
+                                    AgentPermissionPresetMode.AUTO -> AgyCyan
+                                    AgentPermissionPresetMode.REQUEST_REVIEW -> AgyGreen
+                                    AgentPermissionPresetMode.UNSPECIFIED -> AgyMuted
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(AgyBubble)
+                                        .border(1.dp, presetTint.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                        .clickable { onCyclePermissionPreset() }
+                                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Shield,
+                                        contentDescription = permissionPreset.shortLabel,
+                                        tint = presetTint,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Text(permissionPreset.shortLabel, color = presetTint, fontSize = 11.sp, fontWeight = FontWeight.Medium)
                                 }
 
                                 // Desktop GUI-style compact Base Model Switcher pill
@@ -2488,13 +2549,15 @@ private fun TimelineItemView(
                                 RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 4.dp)
                             )
                     ) {
-                        Text(
-                            text = highlightPromptCapsules(userText),
-                            color = AgyText,
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = highlightPromptCapsules(userText),
+                                color = AgyText,
+                                fontSize = 15.sp,
+                                lineHeight = 22.sp,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
                     }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2649,16 +2712,18 @@ private fun TimelineItemView(
                         }
                         if (showThinking) {
                             Divider(color = AgySubtleDivider, thickness = 1.dp)
-                            Text(
-                                text = item.absorbedThinkingText,
-                                color = AgyMuted,
-                                fontSize = 12.5.sp,
-                                lineHeight = 19.sp,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(AgySurfaceObsidian)
-                                    .padding(12.dp)
-                            )
+                            SelectionContainer {
+                                Text(
+                                    text = item.absorbedThinkingText,
+                                    color = AgyMuted,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 19.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(AgySurfaceObsidian)
+                                        .padding(12.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -2792,7 +2857,9 @@ private fun TimelineItemView(
                         )
                     }
                     if (expanded && hasDetail) {
-                        Text(text = step.detailText, color = AgyMuted, fontSize = 11.5.sp, lineHeight = 16.sp)
+                        SelectionContainer {
+                            Text(text = step.detailText, color = AgyMuted, fontSize = 11.5.sp, lineHeight = 16.sp)
+                        }
                     }
                 }
             }
@@ -2813,12 +2880,14 @@ private fun TimelineItemView(
                     verticalAlignment = Alignment.Top
                 ) {
                     Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = AgyRed, modifier = Modifier.size(16.dp))
-                    Text(
-                        text = step.errorText.ifBlank { step.detailText.ifBlank { s.executionErrorFallback } },
-                        color = AgyRed,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = step.errorText.ifBlank { step.detailText.ifBlank { s.executionErrorFallback } },
+                            color = AgyRed,
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp
+                        )
+                    }
                 }
             }
         }
@@ -2940,13 +3009,15 @@ private fun EvidenceStepRow(
                             .horizontalScroll(rememberScrollState())
                             .padding(8.dp)
                     ) {
-                        Text(
-                            text = body,
-                            color = AgyMuted,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp,
-                            lineHeight = 16.sp
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = body,
+                                color = AgyMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            )
+                        }
                     }
                 }
             }
@@ -3691,6 +3762,8 @@ private fun RightToolsDrawerContent(
     onClose: () -> Unit,
     onOpenDiff: () -> Unit,
     onOpenArtifacts: () -> Unit,
+    onOpenTerminal: () -> Unit = {},
+    onOpenLocalhostPreview: () -> Unit = {},
     onOpenLogs: () -> Unit,
     onOpenUsage: () -> Unit,
     onRefreshUsage: () -> Unit,
@@ -3768,6 +3841,24 @@ private fun RightToolsDrawerContent(
                 subtitle = s.artifactToolSubtitle,
                 badgeText = if (artifactCount > 0) "$artifactCount" else s.open,
                 onClick = onOpenArtifacts
+            )
+
+            RightToolActionCard(
+                icon = Icons.Rounded.Terminal,
+                iconTint = AgyAmber,
+                title = s.remoteTerminalTitle,
+                subtitle = s.remoteTerminalSubtitle,
+                badgeText = s.open,
+                onClick = onOpenTerminal
+            )
+
+            RightToolActionCard(
+                icon = Icons.Rounded.Public,
+                iconTint = AgyPrimary,
+                title = s.localhostPreviewTitle,
+                subtitle = s.localhostPreviewSubtitle,
+                badgeText = s.open,
+                onClick = onOpenLocalhostPreview
             )
 
             RightToolActionCard(

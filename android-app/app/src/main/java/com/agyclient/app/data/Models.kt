@@ -1179,6 +1179,102 @@ data class TerminalInfo(
     val workspaceUri: String = ""
 )
 
+data class TerminalOutputChunk(
+    val output: ByteArray = ByteArray(0),
+    val exitCode: Int? = null,
+    val title: String = "",
+    val cwd: String = "",
+    val isScrollback: Boolean = false
+) {
+    val text: String get() = String(output, Charsets.UTF_8)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TerminalOutputChunk) return false
+        return output.contentEquals(other.output) &&
+            exitCode == other.exitCode &&
+            title == other.title &&
+            cwd == other.cwd &&
+            isScrollback == other.isScrollback
+    }
+
+    override fun hashCode(): Int {
+        var r = output.contentHashCode()
+        r = 31 * r + (exitCode ?: -1)
+        r = 31 * r + title.hashCode()
+        r = 31 * r + cwd.hashCode()
+        r = 31 * r + isScrollback.hashCode()
+        return r
+    }
+}
+
+data class SandboxHttpHeader(
+    val name: String,
+    val value: String
+)
+
+data class SandboxPortResponse(
+    val statusCode: Int,
+    val headers: List<SandboxHttpHeader> = emptyList(),
+    val body: ByteArray = ByteArray(0),
+    val truncated: Boolean = false
+) {
+    val contentType: String
+        get() = headers.firstOrNull { it.name.equals("content-type", ignoreCase = true) }?.value.orEmpty()
+
+    val isHtml: Boolean
+        get() {
+            val ct = contentType.lowercase()
+            if (ct.contains("text/html") || ct.contains("application/xhtml")) return true
+            val peek = String(body, 0, minOf(body.size, 256), Charsets.UTF_8).trimStart().lowercase()
+            return peek.startsWith("<!doctype html") || peek.startsWith("<html")
+        }
+
+    val bodyText: String get() = String(body, Charsets.UTF_8)
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SandboxPortResponse) return false
+        return statusCode == other.statusCode &&
+            headers == other.headers &&
+            body.contentEquals(other.body) &&
+            truncated == other.truncated
+    }
+
+    override fun hashCode(): Int =
+        31 * (31 * statusCode + headers.hashCode()) + body.contentHashCode()
+}
+
+enum class AgentPermissionPresetMode(val wireValue: String) {
+    UNSPECIFIED("AGENT_PERMISSION_PRESET_UNSPECIFIED"),
+    REQUEST_REVIEW("AGENT_PERMISSION_PRESET_REQUEST_REVIEW"),
+    AUTO("AGENT_PERMISSION_PRESET_AUTO"),
+    TURBO("AGENT_PERMISSION_PRESET_TURBO");
+
+    val shortLabel: String
+        get() = when (this) {
+            REQUEST_REVIEW -> if (AppI18n.isEnglish) "Review" else "审批"
+            AUTO -> "Auto"
+            TURBO -> "Turbo"
+            UNSPECIFIED -> if (AppI18n.isEnglish) "Default" else "默认"
+        }
+
+    companion object {
+        fun fromWire(value: String?): AgentPermissionPresetMode {
+            val upper = value?.trim()?.uppercase().orEmpty()
+            return when {
+                upper.contains("TURBO") -> TURBO
+                upper.contains("AUTO") -> AUTO
+                upper.contains("REVIEW") -> REQUEST_REVIEW
+                upper == "3" -> TURBO
+                upper == "6" -> AUTO
+                upper == "2" -> REQUEST_REVIEW
+                else -> UNSPECIFIED
+            }
+        }
+    }
+}
+
 data class ArtifactPreviewState(
     val uri: String,
     val title: String,

@@ -110,6 +110,7 @@ class HostCapabilityRegistry {
         val unsupportedMethods: MutableSet<String> = ConcurrentHashMap.newKeySet(),
         @Volatile var negativeSliceUnsupported: Boolean = false,
         @Volatile var protoStepsUnsupported: Boolean = false,
+        @Volatile var protoStreamUnsupported: Boolean = false,
         @Volatile var stepOffsetIgnored: Boolean = false,
         val jsonCeilingByCascade: ConcurrentHashMap<String, Int> = ConcurrentHashMap()
     )

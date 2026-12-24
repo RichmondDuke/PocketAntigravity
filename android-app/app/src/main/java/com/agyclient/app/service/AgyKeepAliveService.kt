@@ -19,6 +19,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.RemoteInput
 import com.agyclient.app.MainActivity
 import com.agyclient.app.i18n.AppI18n
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -403,9 +404,86 @@ class AgyKeepAliveService : Service() {
             }
         }
 
-        fun postAgentAlert(context: Context, title: String, message: String) {
+        private fun buildReplyAction(
+            context: Context,
+            requestCode: Int,
+            cascadeId: String
+        ): NotificationCompat.Action {
+            val s = AppI18n.current
+            val remoteInput = RemoteInput.Builder(AgyNotificationActionReceiver.KEY_REPLY_TEXT)
+                .setLabel(s.serviceReplyHint)
+                .build()
+            val replyIntent = Intent(context, AgyNotificationActionReceiver::class.java).apply {
+                action = AgyNotificationActionReceiver.ACTION_REPLY
+                putExtra(EXTRA_CASCADE_ID, cascadeId)
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val replyPi = PendingIntent.getBroadcast(context, requestCode, replyIntent, flags)
+            return NotificationCompat.Action.Builder(
+                android.R.drawable.ic_menu_send,
+                s.serviceReply,
+                replyPi
+            )
+                .addRemoteInput(remoteInput)
+                .setAllowGeneratedReplies(false)
+                .build()
+        }
+
+        private fun buildPublicAlert(
+            context: Context,
+            summaryText: String,
+            iconRes: Int
+        ): Notification {
+            return NotificationCompat.Builder(context, CHANNEL_ALERTS)
+                .setSmallIcon(iconRes)
+                .setContentTitle("PocketAntigravity")
+                .setContentText(summaryText)
+                .setAutoCancel(true)
+                .build()
+        }
+
+        fun postReplyConfirmation(
+            context: Context,
+            replyText: String,
+            cascadeId: String
+        ) {
             try {
                 createNotificationChannels(context)
+                val s = AppI18n.current
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val launchIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val pi = PendingIntent.getActivity(
+                    context,
+                    102,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                val builder = NotificationCompat.Builder(context, CHANNEL_ALERTS)
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentTitle("PocketAntigravity")
+                    .setContentText(s.serviceReplySent)
+                    .setRemoteInputHistory(arrayOf(replyText))
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(buildPublicAlert(context, s.serviceReplySent, android.R.drawable.ic_dialog_info))
+                    .setAutoCancel(true)
+                    .setOnlyAlertOnce(true)
+                    .setContentIntent(pi)
+                    .addAction(buildReplyAction(context, 204, cascadeId))
+                nm.notify(ALERT_NOTIFICATION_ID, builder.build())
+            } catch (_: Exception) {
+            }
+        }
+
+        fun postAgentAlert(context: Context, title: String, message: String, cascadeId: String = "") {
+            try {
+                createNotificationChannels(context)
+                val s = AppI18n.current
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 val launchIntent = Intent(context, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -421,8 +499,11 @@ class AgyKeepAliveService : Service() {
                     .setContentTitle(title)
                     .setContentText(message)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(buildPublicAlert(context, s.servicePublicAlertReply, android.R.drawable.ic_dialog_info))
                     .setAutoCancel(true)
                     .setContentIntent(pi)
+                    .addAction(buildReplyAction(context, 203, cascadeId))
                     .build()
                 nm.notify(ALERT_NOTIFICATION_ID, n)
             } catch (_: Exception) {
@@ -481,11 +562,14 @@ class AgyKeepAliveService : Service() {
                     .setContentTitle(title)
                     .setContentText(message)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(buildPublicAlert(context, s.servicePublicAlertApproval, android.R.drawable.ic_dialog_alert))
                     .setPriority(NotificationCompat.PRIORITY_HIGH)
                     .setAutoCancel(true)
                     .setContentIntent(pi)
                     .addAction(android.R.drawable.ic_input_add, allowLabel, allowPi)
                     .addAction(android.R.drawable.ic_delete, s.serviceDeny, denyPi)
+                    .addAction(buildReplyAction(context, 205, cascadeId))
 
                 nm.notify(ALERT_NOTIFICATION_ID, builder.build())
             } catch (_: Exception) {

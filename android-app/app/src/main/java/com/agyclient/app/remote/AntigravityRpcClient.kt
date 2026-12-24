@@ -1,5 +1,6 @@
 package com.agyclient.app.remote
 
+import com.agyclient.app.data.AgentPermissionPresetMode
 import com.agyclient.app.data.ArtifactItem
 import com.agyclient.app.data.CascadeStepItem
 import com.agyclient.app.data.CascadeSummary
@@ -11,8 +12,11 @@ import com.agyclient.app.data.ProjectItem
 import com.agyclient.app.data.PromptAttachment
 import com.agyclient.app.data.RemoteFilePayload
 import com.agyclient.app.data.RemoteInstance
+import com.agyclient.app.data.SandboxHttpHeader
+import com.agyclient.app.data.SandboxPortResponse
 import com.agyclient.app.data.SlashCommandItem
 import com.agyclient.app.data.TerminalInfo
+import com.agyclient.app.data.TerminalOutputChunk
 import com.agyclient.app.data.TransportKind
 import com.agyclient.app.data.UsageSnapshot
 import com.agyclient.app.data.WorkspaceFileItem
@@ -1740,6 +1744,115 @@ class AntigravityRpcClient(
         return AntigravityProto.decodeListTerminalsResponseJson(raw)
     }
 
+    suspend fun streamTerminalOutput(
+        instanceUuid: String,
+        terminalId: String,
+        onChunk: suspend (TerminalOutputChunk) -> Unit
+    ) {
+        val rpcPath = "/exa.language_server_pb.LanguageServerService/StreamTerminalOutput"
+        val reqBytes = AntigravityProto.encodeStreamTerminalOutputJson(terminalId)
+        val headers = mapOf(
+            "x-is-streaming" to "true",
+            "content-type" to "application/connect+json",
+            "connect-protocol-version" to "1",
+            "connect-accept-encoding" to "gzip",
+            "x-jetski-remote-control-user-agent" to "PocketAntigravity-Android/2.0"
+        )
+        val decoder = WireCodec.ConnectStreamDecoder()
+        val chunkHandler: suspend (BoqJspbCodec.ProxyResponseData) -> Unit = { resp ->
+            val raw = WireCodec.decompressGzipIfNeeded(resp.payload)
+            if (raw.isNotEmpty()) {
+                val peek = String(raw, Charsets.UTF_8).trimStart()
+                if (!decoder.hasBufferedBytes() && peek.startsWith("{")) {
+                    AntigravityProto.decodeStreamTerminalOutputJson(peek)?.let { onChunk(it) }
+                } else {
+                    for (frame in decoder.feed(raw)) {
+                        val frameBytes = if ((frame.flags and 1) != 0) {
+                            WireCodec.decompressGzipIfNeeded(frame.payload)
+                        } else {
+                            frame.payload
+                        }
+                        if ((frame.flags and 2) != 0) {
+                            val errObj = runCatching {
+                                JSONObject(String(frameBytes, Charsets.UTF_8)).optJSONObject("error")
+                            }.getOrNull()
+                            if (errObj != null) {
+                                throw IllegalStateException(errObj.optString("message", "Terminal stream error"))
+                            }
+                        } else {
+                            val txt = String(frameBytes, Charsets.UTF_8)
+                            if (txt.trimStart().startsWith("{")) {
+                                AntigravityProto.decodeStreamTerminalOutputJson(txt)?.let { onChunk(it) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (preferWebRtcP2p && meshClient.isMeshReady.value) {
+            try {
+                meshClient.streamProxyCommand(instanceUuid, rpcPath, reqBytes, headers, chunkHandler)
+                return
+            } catch (c: CancellationException) {
+                throw c
+            } catch (_: Exception) {
+            }
+        }
+        boqApi.streamProxyCommand(instanceUuid, rpcPath, reqBytes, headers, chunkHandler)
+    }
+
+    suspend fun fetchSandboxPort(
+        instanceUuid: String,
+        conversationId: String,
+        port: Int,
+        method: String = "GET",
+        path: String = "/",
+        headers: List<SandboxHttpHeader> = emptyList(),
+        body: ByteArray? = null
+    ): SandboxPortResponse {
+        val reqJson = AntigravityProto.encodeFetchSandboxPortJson(
+            conversationId = conversationId,
+            port = port,
+            method = method,
+            path = path,
+            headers = headers,
+            body = body
+        )
+        val raw = unaryJson(
+            instanceUuid,
+            "/exa.language_server_pb.LanguageServerService/FetchSandboxPort",
+            reqJson
+        )
+        return AntigravityProto.decodeFetchSandboxPortJson(raw)
+    }
+
+    suspend fun getPermissionPreset(instanceUuid: String): AgentPermissionPresetMode {
+        return try {
+            val raw = unaryJson(
+                instanceUuid,
+                "/exa.language_server_pb.LanguageServerService/GetPermissionSettings",
+                "{}"
+            )
+            AntigravityProto.decodePermissionSettingsPresetJson(raw)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (_: Throwable) {
+            AgentPermissionPresetMode.UNSPECIFIED
+        }
+    }
+
+    suspend fun setPermissionPreset(
+        instanceUuid: String,
+        preset: AgentPermissionPresetMode
+    ) {
+        val body = AntigravityProto.encodeUpdatePermissionSettingsJson(preset)
+        unaryJson(
+            instanceUuid,
+            "/exa.language_server_pb.LanguageServerService/UpdatePermissionSettings",
+            body
+        )
+    }
+
     suspend fun probeTerminalChannel(
         instanceUuid: String,
         conversationId: String = "",
@@ -1994,16 +2107,26 @@ class AntigravityRpcClient(
 
         val profile = hostCapabilities.profile(instanceUuid)
         val effectiveStart = if (profile.negativeSliceUnsupported && startIndex < 0) 0 else startIndex
+        val useBinaryProto = !profile.protoStreamUnsupported
 
-        val reqBytes = AntigravityProto.encodeStreamAgentStateUpdatesRequestJson(
-            conversationId = conversationId,
-            subscriberId = subscriberId,
-            startIndex = effectiveStart,
-            endIndexExclusive = endIndexExclusive
-        )
+        val reqBytes = if (useBinaryProto) {
+            AntigravityProto.encodeStreamAgentStateUpdatesRequest(
+                conversationId = conversationId,
+                subscriberId = subscriberId,
+                startIndex = effectiveStart,
+                endIndexExclusive = endIndexExclusive
+            )
+        } else {
+            AntigravityProto.encodeStreamAgentStateUpdatesRequestJson(
+                conversationId = conversationId,
+                subscriberId = subscriberId,
+                startIndex = effectiveStart,
+                endIndexExclusive = endIndexExclusive
+            )
+        }
         val headers = mapOf(
             "x-is-streaming" to "true",
-            "content-type" to "application/connect+json",
+            "content-type" to if (useBinaryProto) "application/connect+proto" else "application/connect+json",
             "connect-protocol-version" to "1",
             "connect-accept-encoding" to "gzip",
             "x-jetski-remote-control-user-agent" to "PocketAntigravity-Android/2.0"
@@ -2098,6 +2221,12 @@ class AntigravityRpcClient(
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
+            if (useBinaryProto && HostCapabilityRegistry.isBinaryProtoUnsupportedError(e)) {
+                profile.protoStreamUnsupported = true
+                ConnectionLogStore.warn("RPC", "StreamAgentStateUpdates connect+proto unsupported, falling back to connect+json")
+                streamAgentStateUpdates(instanceUuid, conversationId, subscriberId, startIndex, endIndexExclusive, onEvent)
+                return
+            }
             val lower = e.message?.lowercase().orEmpty()
             if (effectiveStart < 0 && (lower.contains("startindex") || lower.contains("invalid") || lower.contains("bounds"))) {
                 profile.negativeSliceUnsupported = true

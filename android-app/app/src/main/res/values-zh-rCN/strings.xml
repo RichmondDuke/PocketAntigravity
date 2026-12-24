@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PocketAntigravity</string>
+    <string name="ask_antigravity_action">问 Antigravity</string>
+    <string name="tile_new_run">新建 Agy 任务</string>
+    <string name="tile_voice_run">语音 Agy 任务</string>
 </resources>
